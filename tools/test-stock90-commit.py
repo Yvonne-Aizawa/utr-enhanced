@@ -747,6 +747,25 @@ def experimental_trial():
         mock_wc.unlink()
         shutil.rmtree(backup / 'commit')
         shutil.rmtree(op)
+        guard = ['-N UTR_RC3', '-A INPUT -j UTR_RC3',
+                 '-A UTR_RC3 -i lo -j RETURN', '-A UTR_RC3 -i br-lan -j RETURN']
+        guard += [f'-A UTR_RC3 -p tcp -m tcp --dport {port} -j DROP' for port in (22, 8080, 8443)]
+        v05 = ['-N UTR_V05', '-A INPUT -p tcp -m tcp --dport 8443 -j UTR_V05',
+               '-A UTR_V05 -s 192.168.29.0/24 -i br-lan -j ACCEPT', '-A UTR_V05 -j DROP']
+        def restore_firewall():
+            for family, rules in [('iptables', guard + v05), ('ip6tables', guard)]:
+                (fake / 'sim' / (family + '.rules')).write_text('\n'.join(rules) + '\n')
+        restore_firewall()
+        rules = fake / 'sim/iptables.rules'
+        with rules.open('a') as table:
+            table.write('-A UTR_V05 -j RETURN\n')
+        refused = run(commit, opted, check=False)
+        require(refused.returncode and 'Pre-write check failed' in refused.stderr
+                and not (fake / 'sim/flash').exists() and not cron.exists()
+                and not (backup / 'commit/verified').exists(), 'commit accepted firewall drift')
+        restore_firewall()
+        shutil.rmtree(backup / 'commit')
+        shutil.rmtree(op)
         (fake / 'sim/fail-write').touch()
         refused = run(commit, opted, check=False)
         require(refused.returncode and 'Original flash verified' in refused.stderr and
@@ -781,15 +800,6 @@ def experimental_trial():
         (flash / 'system.cfg').write_bytes(cfg)
         shutil.rmtree(backup / 'removal')
         shutil.rmtree(op)
-        guard = ['-N UTR_RC3', '-A INPUT -j UTR_RC3',
-                 '-A UTR_RC3 -i lo -j RETURN', '-A UTR_RC3 -i br-lan -j RETURN']
-        guard += [f'-A UTR_RC3 -p tcp -m tcp --dport {port} -j DROP' for port in (22, 8080, 8443)]
-        v05 = ['-N UTR_V05', '-A INPUT -p tcp -m tcp --dport 8443 -j UTR_V05',
-               '-A UTR_V05 -s 192.168.29.0/24 -i br-lan -j ACCEPT', '-A UTR_V05 -j DROP']
-        def restore_firewall():
-            for family, rules in [('iptables', guard + v05), ('ip6tables', guard)]:
-                (fake / 'sim' / (family + '.rules')).write_text('\n'.join(rules) + '\n')
-        restore_firewall()
         (fake / 'sim/strict-listeners').touch()
         run(['ssh', 'utr', '/etc/persistent/utr-enhanced/service.sh'], opted)
         for family, extra in [('iptables', '-A UTR_V05 -j RETURN'),
@@ -813,6 +823,21 @@ def experimental_trial():
         os.kill(int(pid), 0)
         exe.unlink()
         exe.symlink_to('/tmp/utr-web')
+        shutil.rmtree(backup / 'removal')
+        shutil.rmtree(op)
+        watchdog_pid = fake / 'var/run/utr-enhanced.pid'
+        watchdog_pid.write_text(pid)  # Live listener, stale watchdog identity.
+        tables = {path: path.read_bytes() for path in (fake / 'sim').glob('*.rules')}
+        refused = run(remove, opted, check=False)
+        require(refused.returncode and 'Could not stop the owned service' in refused.stderr
+                and (app / 'service.sh').is_file(), 'stale watchdog disabled startup')
+        for listener in ('utr-web', 'utr-gateway-lan'):
+            os.kill(int((fake / 'sim' / (listener + '.pid')).read_text()), 0)
+        require(all(path.read_bytes() == data for path, data in tables.items())
+                and (flash / 'system.cfg').read_bytes() == cfg
+                and (flash / 'persistent/utr-enhanced/service.sh').is_file(),
+                'stale watchdog refusal changed firewall or flash')
+        watchdog_pid.unlink()
         shutil.rmtree(backup / 'removal')
         shutil.rmtree(op)
         # An independent holder survives listener shutdown. Stop before staging removal.
@@ -848,6 +873,11 @@ def experimental_trial():
         restore_firewall()
         (fake / 'sim/locked-watchdog').touch()
         run(['ssh', 'utr', 'nohup /etc/persistent/utr-enhanced/service.sh >/dev/null 2>&1 </dev/null &'], opted)
+        records = [watchdog_pid, fake / 'sim/utr-web.pid', fake / 'sim/utr-gateway-lan.pid']
+        deadline = time.monotonic() + 5
+        while not all(record.is_file() and record.read_text().strip().isdigit() for record in records):
+            require(time.monotonic() < deadline, 'watchdog and listeners failed to start')
+            time.sleep(0.05)
         lock_check = ['flock', '-n', str(lock_path), 'true']
         require(run(lock_check, opted, check=False).returncode == 1, 'watchdog lock was free')
         unrelated = work / 'utr-web'

@@ -34,7 +34,8 @@ qualify123(){
    sizecheck
  fi
  r "cd '$dir' && sh qualify123-device.sh stage $expected" || fail 'Staging failed. Preserve the journal and inspect RAM and flash.'
- if ! (sizecheck) || { [[ "$phase" == commit ]] && ! r "/bin/sh '$B/v05/health09.sh' --guard-check"; }; then
+ if ! (sizecheck) || { [[ "$phase" == commit ]] && ! r "$(firewall_checks123)
+/bin/sh '$B/v05/health09.sh' --guard-check && check_firewall"; }; then
    r "cd '$dir' && sh qualify123-device.sh cancel $expected" || fail 'Staged state changed. Preserve the journal and inspect RAM and flash.'
    fail 'Pre-write check failed. Original flash verified and RAM configuration restored. Journal retained.'
  fi

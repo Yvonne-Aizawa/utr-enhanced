@@ -65,14 +65,8 @@ stock_display(){
  done
  fail 'Native LCD recovery not verified'
 }
-stop_owned(){
- if [[ "$MODE" == uninstall123 ]]; then
-   r "$(cat <<'STRICT_STOP'
-set -eu
-B=/etc/persistent/utr-enhanced
-P=/var/run/utr-enhanced.pid
-test "$(cat "$B/stock90-owner")" = utr-stock-candidate-1
-
+firewall_checks123(){
+ cat <<'FIREWALL'
 # Compare every chain rule and every jump/goto reference in the filter table.
 chain_rules(){
  if [ "$1" = UTR_V05 ]; then
@@ -98,6 +92,17 @@ check_chain(){
 check_firewall(){
  check_chain iptables UTR_V05 && check_chain iptables UTR_RC3 && check_chain ip6tables UTR_RC3
 }
+FIREWALL
+}
+stop_owned(){
+ if [[ "$MODE" == uninstall123 ]]; then
+   r "$(firewall_checks123)
+$(cat <<'STRICT_STOP'
+set -eu
+B=/etc/persistent/utr-enhanced
+P=/var/run/utr-enhanced.pid
+test "$(cat "$B/stock90-owner")" = utr-stock-candidate-1
+
 remove_chain(){
  check_chain "$1" "$2"
  # Exact deletions preserve any foreign rule inserted after inspection.
@@ -123,15 +128,21 @@ gateway_pid(){ listener_pid 192.168.29.1:8443 "$B/v05/utr-gateway-lan"; }
 check_firewall
 web=$(web_pid)
 gateway=$(gateway_pid)
+watchdog_pid(){
+ if [ -e "$P" ]; then
+  p=$(cat "$P") || return 1
+  case "$p" in ""|0*|*[!0-9]*) exit 1;; esac
+  [ "/proc/$p/exe" -ef /bin/sh ] || return 1
+  [ "/proc/$p/fd/8" -ef /var/run/utr-enhanced.lock ] || return 1
+  printf "%s\000" /bin/sh "$B/service.sh" | cmp -s - "/proc/$p/cmdline" || return 1
+  echo "$p"
+ fi
+}
+watchdog=$(watchdog_pid)
 mv "$B/service.sh" "$B/service.sh.disabled"
-if [ -e "$P" ]; then
- p=$(cat "$P")
- case "$p" in ""|0*|*[!0-9]*) exit 1;; esac
- [ "/proc/$p/exe" -ef /bin/sh ]
- [ "/proc/$p/fd/8" -ef /var/run/utr-enhanced.lock ]
- printf "%s\000" /bin/sh "$B/service.sh" | cmp -s - "/proc/$p/cmdline"
- kill "$p"
-fi
+current=$(watchdog_pid)
+[ "$current" = "$watchdog" ]
+if [ -n "$watchdog" ]; then kill "$watchdog"; fi
 sleep 7
 [ "$(web_pid)" = "$web" ]
 [ "$(gateway_pid)" = "$gateway" ]
