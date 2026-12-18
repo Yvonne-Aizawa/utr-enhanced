@@ -245,6 +245,9 @@ def cfgmtd():
             shutil.rmtree(persisted)
         shutil.copytree(source / 'persistent', persisted)
         shutil.copy2(source / 'system.cfg', src)
+        if source == flash and (root / 'sim/corrupt-readback').exists():
+            with src.open('ab') as out:
+                out.write(b'changed-readback=1\n')
         return
     sys.exit(2)
 
@@ -563,7 +566,8 @@ def experimental_trial():
         (checkout / 'src/runtime').mkdir(parents=True)
         (checkout / 'web').mkdir()
         (checkout / 'tools').mkdir()
-        for name in ('stock90.sh', 'runtime-manifest.py', 'storage-budget.sh'):
+        for name in ('stock90.sh', 'runtime-manifest.py', 'storage-budget.sh', 'qualify123.sh',
+                     'qualify123-device.sh', 'qualification123.py'):
             shutil.copy2(ROOT / 'tools' / name, checkout / 'tools' / name)
         shutil.copy2(ROOT / 'install.sh', checkout)
         for script in [bundle / 'service.sh', *(bundle / 'v05').glob('*.sh')]:
@@ -619,6 +623,106 @@ def experimental_trial():
         require(not (fake / 'etc/persistent/utr-enhanced').exists(), 'experimental cleanup failed')
         require(not (fake / 'sim/flash').exists(), 'experimental flow wrote flash')
         require((fake / 'tmp/system.cfg').read_bytes() == original_cfg, 'experimental flow changed config')
+        write_exec(loader, '#!/bin/sh\nexit 0\n')
+        (checkout / 'build/host').mkdir(parents=True)
+        for binary in ('utr-web.gz', 'utr-gateway-lan'):
+            shutil.copy2(bundle / 'v05' / binary, checkout / 'build/host' / binary)
+        trial = run([install, 'trial', str(bundle), '--confirm-stock'], opted)
+        backup = Path(trial.stdout.split('private backup: ')[1].splitlines()[0])
+        commit = [install, 'persist123', str(backup), '--confirm-persist123']
+        remove = [install, 'uninstall123', str(backup), '--confirm-uninstall123']
+        require(run(commit[:-1], opted, check=False).returncode, 'missing confirmation accepted')
+        require(run(remove, opted, check=False).returncode, 'trial removed as committed')
+        version.write_text('BZ.6.6.118\n')
+        require(run(commit, opted, check=False).returncode, 'qualification crossed firmware gates')
+        version.write_text('BZ.6.6.123\n')
+        op = fake / 'tmp/utr123-operation'
+        op.mkdir()
+        require(run(commit, opted, check=False).returncode, 'interrupted operation ignored')
+        op.rmdir()
+        live_cfg = fake / 'tmp/system.cfg'
+        live_cfg.write_bytes(original_cfg + b'changed=1\n')
+        require(run(commit, opted, check=False).returncode, 'stale native baseline accepted')
+        require(not (fake / 'sim/flash').exists(), 'stale trial wrote flash')
+        # Restore this fixture to its pre-attempt snapshot for the next injection.
+        live_cfg.write_bytes(original_cfg)
+        shutil.rmtree(backup / 'commit')
+        shutil.rmtree(op)
+        unexpected = app / 'v05/unreviewed.sh'
+        unexpected.touch()
+        require(run(commit, opted, check=False).returncode, 'unreviewed runtime file accepted')
+        require(not (fake / 'sim/flash').exists(), 'unreviewed runtime wrote flash')
+        unexpected.unlink()
+        shutil.rmtree(backup / 'commit')
+        shutil.rmtree(op)
+        # Drive the shared reserve check with a simulated oversized measurement.
+        # The real storage ceiling and reserve remain unchanged.
+        mock_wc = fake / 'opt/mock/bin/wc'
+        # The fixture has a fake /proc. Identify the compressed input by its gzip
+        # signature without depending on kernel fd paths.
+        write_exec(mock_wc, '#!/usr/bin/python3\nimport sys\ndata=sys.stdin.buffer.read()\n'
+                   'print(380001 if data.startswith(bytes.fromhex("1f8b")) else len(data))\n')
+        refused = run(commit, opted, check=False)
+        require(refused.returncode and 'storage precheck failed' in refused.stderr, 'reserve bypassed')
+        require(not cron.exists() and not (fake / 'sim/flash').exists(), 'storage refusal changed state')
+        mock_wc.unlink()
+        shutil.rmtree(backup / 'commit')
+        shutil.rmtree(op)
+        (fake / 'sim/fail-write').touch()
+        refused = run(commit, opted, check=False)
+        require(refused.returncode and 'Original flash verified' in refused.stderr and
+                not (backup / 'commit/verified').exists(), 'failed write outcome: ' + refused.stderr[-400:])
+        require(live_cfg.read_bytes() == original_cfg and not cron.exists(), 'RAM rollback failed')
+        require(run(commit, opted, check=False).returncode, 'interrupted write retried')
+        (fake / 'sim/fail-write').unlink()
+        shutil.rmtree(backup / 'commit')
+        shutil.rmtree(op)
+        # Report success from cfgmtd -w, then return inconsistent readback.
+        corrupt = fake / 'sim/corrupt-readback'
+        corrupt.touch()
+        refused = run(commit, opted, check=False)
+        require(refused.returncode and (fake / 'sim/flash').exists(), 'readback injection missed write')
+        require(not (backup / 'commit/verified').exists() and op.exists(), 'bad readback verified')
+        require(run(remove, opted, check=False).returncode, 'uncertain flash allowed removal')
+        # Restore the simulated pre-commit image, never write compensating flash.
+        corrupt.unlink()
+        shutil.rmtree(fake / 'sim/flash')
+        live_cfg.write_bytes(original_cfg)
+        cron.unlink()
+        shutil.rmtree(backup / 'commit')
+        shutil.rmtree(op)
+        run(commit, opted)
+        flash = fake / 'sim/flash'
+        require_native((flash / 'system.cfg').read_text(), 'experimental commit')
+        require((backup / 'commit/verified').is_file(), 'missing commit receipt')
+        cfg = (flash / 'system.cfg').read_bytes()
+        (flash / 'system.cfg').write_bytes(cfg.replace(b'cron.1.user=ui', b'cron.1.user=other'))
+        require(run(remove, opted, check=False).returncode, 'external flash cron edit accepted')
+        require((fake / 'sim/listeners-up').exists(), 'ambiguous removal stopped service')
+        (flash / 'system.cfg').write_bytes(cfg)
+        shutil.rmtree(backup / 'removal')
+        shutil.rmtree(op)
+        (fake / 'sim/fail-write').touch()
+        refused = run(remove, opted, check=False)
+        require(refused.returncode and 'Original flash verified' in refused.stderr,
+                'refused removal lacked verified rollback')
+        require(live_cfg.read_bytes() == cfg and (app / 'service.sh.disabled').exists(),
+                'removal rollback lost config or enabled the stopped service')
+        require(not (backup / 'removal/verified').exists() and op.exists(),
+                'ambiguous removal cleared its journal')
+        require(run(remove, opted, check=False).returncode, 'unverified removal retried')
+        # Reload only the simulated router from its known, verified flash image.
+        (fake / 'sim/fail-write').unlink()
+        shutil.rmtree(app)
+        shutil.copytree(flash / 'persistent/utr-enhanced', app)
+        shutil.rmtree(backup / 'removal')
+        shutil.rmtree(op)
+        run(['ssh', 'utr', '/etc/persistent/utr-enhanced/service.sh'], opted)
+        run(remove, opted)
+        require((flash / 'system.cfg').read_bytes() == original_cfg, 'removal changed native bytes')
+        require(not (flash / 'persistent/utr-enhanced').exists(), 'removal left persistent app')
+        require((backup / 'removal/verified').is_file(), 'missing removal receipt')
+        print('PASS simulated BZ.6.6.123 opt-in, refusal, rollback, readback and owned removal')
 
 
 def main():

@@ -25,11 +25,15 @@ RESTART='restart(){
 }'
 preflight(){
  FIRMWARE=$(r 'cat /etc/version') || fail 'Could not read /etc/version'
+ if [[ "$MODE" == persist123 || "$MODE" == uninstall123 ]]; then
+   [[ "$FIRMWARE" == BZ.6.6.123 ]] || fail "Qualification requires exact BZ.6.6.123"
+ fi
  case "$FIRMWARE" in
   BZ.6.6.118) ;;
   BZ.6.6.123)
    [[ ${UTR_EXPERIMENTAL_6_6_123:-} == 1 ]] || fail 'BZ.6.6.123 requires UTR_EXPERIMENTAL_6_6_123=1'
    [[ "$MODE" != commit ]] || fail 'Flash commit is disabled on experimental BZ.6.6.123'
+   r 'test ! -e /tmp/utr123-operation' || fail 'Qualification in progress or interrupted. Inspect the private backup and router state.'
    if [[ "$MODE" != remove ]]; then
     r 'set -e
       test -x /lib/ld-musl-arm.so.1
@@ -44,6 +48,12 @@ preflight(){
  r 'set -e; test "$(id -u)" = 0; grep -Eq "^mtd10: 00100000 00010000 \"cfg\"$" /proc/mtd; ip -4 addr show dev br-lan | grep -q "192.168.29.1/24"; test -x /usr/etc/utr_api.sh; test -c /dev/fb0; command -v cmp >/dev/null; command -v gzip >/dev/null; command -v cfgmtd >/dev/null; command -v iptables >/dev/null; command -v nohup >/dev/null' || fail 'Stock preflight failed: need root, the cfg partition, 192.168.29.1/24 on br-lan, and the stock tools'
 }
 owned(){ r 'test -f /etc/persistent/utr-enhanced/stock90-owner && test "$(cat /etc/persistent/utr-enhanced/stock90-owner)" = utr-stock-candidate-1' || fail 'Refusing to modify an installation this stock installer does not own'; }
+lock_trial123(){
+ if [[ "$FIRMWARE" == BZ.6.6.123 ]]; then
+   r 'umask 077; mkdir /tmp/utr123-operation' || fail 'Concurrent or interrupted installer operation'
+   trap 'r "rmdir /tmp/utr123-operation" || true; rm -rf "$S"' EXIT
+ fi
+}
 stock_display(){
  if r 'pidof utr40-render utr40-guard utr94-boot >/dev/null'; then
    owned || fail 'Custom display active on an unowned installation; refusing to modify it'
@@ -56,12 +66,25 @@ stock_display(){
  fail 'Native LCD recovery not verified'
 }
 stop_owned(){
- r 'set -e; B=/etc/persistent/utr-enhanced; test "$(cat "$B/stock90-owner")" = utr-stock-candidate-1; if [ -x "$B/service.sh" ]; then mv "$B/service.sh" "$B/service.sh.disabled"; fi; P=/var/run/utr-enhanced.pid; if [ -r "$P" ]; then p=$(cat "$P"); case "$p" in ""|*[!0-9]*) exit 1;; esac; if [ -r /proc/$p/cmdline ] && tr "\000" " " < /proc/$p/cmdline | grep -Fq /etc/persistent/utr-enhanced/service.sh; then kill "$p"; fi; fi; sleep 7; if grep -q UTR_RC3_GUARD_BEGIN "$B/v05/health09.sh"; then /bin/sh "$B/v05/health09.sh" --guard-remove; fi; killall utr-web utr-gateway-lan 2>/dev/null || true; rm -f "$P"; while iptables -C INPUT -p tcp --dport 8443 -j UTR_V05 2>/dev/null; do iptables -D INPUT -p tcp --dport 8443 -j UTR_V05; done; if iptables -L UTR_V05 -n >/dev/null 2>&1; then iptables -F UTR_V05; iptables -X UTR_V05; fi' || fail 'Could not stop the owned service'
+ local strict=0
+ if [[ "$MODE" == uninstall123 ]]; then strict=1; fi
+ r "strict=$strict;"'set -e; B=/etc/persistent/utr-enhanced; test "$(cat "$B/stock90-owner")" = utr-stock-candidate-1; if [ -x "$B/service.sh" ]; then mv "$B/service.sh" "$B/service.sh.disabled"; fi; P=/var/run/utr-enhanced.pid; if [ -r "$P" ]; then p=$(cat "$P"); case "$p" in ""|*[!0-9]*) exit 1;; esac; if [ -r /proc/$p/cmdline ] && tr "\000" " " < /proc/$p/cmdline | grep -Fq /etc/persistent/utr-enhanced/service.sh; then kill "$p"; fi; fi; sleep 7
+ if [ "$strict" = 1 ]; then
+   if [ -e /var/run/utr-enhanced.lock ]; then flock -n /var/run/utr-enhanced.lock true; fi
+   killall utr-web utr-gateway-lan 2>/dev/null || true
+   listeners=$(netstat -lnt)
+   if echo "$listeners" | grep -Eq ":(8443|8080)[[:space:]]"; then exit 1; fi
+ fi
+ if grep -q UTR_RC3_GUARD_BEGIN "$B/v05/health09.sh"; then /bin/sh "$B/v05/health09.sh" --guard-remove; fi; killall utr-web utr-gateway-lan 2>/dev/null || true; rm -f "$P"; while iptables -C INPUT -p tcp --dport 8443 -j UTR_V05 2>/dev/null; do iptables -D INPUT -p tcp --dport 8443 -j UTR_V05; done; if iptables -L UTR_V05 -n >/dev/null 2>&1; then iptables -F UTR_V05; iptables -X UTR_V05; fi' || fail 'Could not stop the owned service'
 }
 sizecheck(){
   local n
   n=$(r 'set -e; umask 077; T=$(mktemp /tmp/utr90-size.XXXXXX); trap '\''rm -f "$T"'\'' EXIT; tar -czf "$T" -C /etc persistent; n=$(wc -c < "$T"); c=$(wc -c < /tmp/system.cfg); rm -f "$T"; echo $((n+c))') || fail 'Could not measure persistent storage before flash was written'
   storage_fits "$n" 'before flash was written' || fail 'Storage budget check failed before flash was written'
+}
+host_sha256(){
+ if command -v sha256sum >/dev/null; then sha256sum "$@"
+ else shasum -a 256 "$@"; fi
 }
 stage_snapshots(){
  local pair
@@ -128,6 +151,7 @@ case "$MODE" in
   preflight
   [[ $# == 3 && $3 == --confirm-stock ]] || fail 'Usage: stock90.sh trial RUNTIME_DIRECTORY --confirm-stock'
   "$0" check
+  lock_trial123
   stock_display
   D=$(python3 -c 'import pathlib,sys; print(pathlib.Path(sys.argv[1]).resolve(strict=True))' "$2"); [[ -d "$D/v05" ]] || fail 'Missing runtime bundle'
   # Exactly the allowlisted files; no tar extraction from untrusted archive.
@@ -159,6 +183,10 @@ case "$MODE" in
   OUT="$HOME/utr-private-backups/stock90-$(date +%Y%m%d-%H%M%S)-$$"; mkdir -p "$OUT"; chmod 700 "$OUT"
   r 'cat /tmp/system.cfg' > "$OUT/system.cfg"; r 'tar -czf - -C /etc persistent' > "$OUT/persistent.tar.gz"; gzip -t "$OUT/persistent.tar.gz"
   cp "$S/password" "$OUT/admin-password"; cp "$S/v05/utr.crt" "$OUT/utr.crt"
+  if [[ "$FIRMWARE" == BZ.6.6.123 ]]; then
+    (cd "$S" && host_sha256 stock90-owner v05/settings v05/utr.key v05/utr.crt) > "$OUT/generated.sha256"
+    cp "$S/calculated" "$OUT/runtime.sha256"
+  fi
   # Stage directly into a new, exclusively owned directory. No flash write in trial.
   r 'set -e; umask 077; mkdir /etc/persistent/utr-enhanced; printf "utr-stock-candidate-1\n" > /etc/persistent/utr-enhanced/stock90-owner; mkdir /etc/persistent/utr-enhanced/v05' || fail 'Could not create the application directory'
   trap 'echo "Trial failed. Do not save or reboot until checking the private backup and running stock90.sh remove --confirm-remove if the owned directory exists." >&2' ERR
@@ -173,12 +201,23 @@ case "$MODE" in
   done
   ((ready)) || fail 'Application listeners did not start'
   if grep -q UTR_RC3_GUARD_BEGIN "$S/v05/health09.sh"; then r "/bin/sh $B/v05/health09.sh --guard-only && /bin/sh $B/v05/health09.sh --guard-check" || fail 'Firewall guard did not pass'; fi; verify_web
+  if [[ "$FIRMWARE" == BZ.6.6.123 ]]; then
+    r "cd '$B' && sha256sum v05/auth-token v05/auth-secret" > "$OUT/auth.sha256"
+    (cd "$OUT" && host_sha256 system.cfg persistent.tar.gz generated.sha256 runtime.sha256 auth.sha256 utr.crt admin-password) > "$OUT/baseline.sha256"
+  fi
   echo "Trial running; password and private backup: $OUT"
   if [[ "$FIRMWARE" == BZ.6.6.123 ]]; then
     echo 'Experimental trial. Avoid native saves. Use remove --confirm-remove with the same opt-in.'
   else
     echo 'Do not click Save settings to flash during trial. Commit or discard using this tool. Reboot normally discards trial unless another native operation saves flash.'
   fi;;
+ persist123|uninstall123)
+  [[ $# == 3 && $3 == "--confirm-$MODE" ]] || fail "Usage: stock90.sh $MODE PRIVATE_TRIAL_BACKUP --confirm-$MODE"
+  preflight
+  owned
+  # shellcheck source=tools/qualify123.sh
+  . "$ROOT/tools/qualify123.sh"
+  qualify123 "$2";;
  commit)
   [[ ${2:-} == --confirm-flash ]] || fail 'Usage: stock90.sh commit --confirm-flash'
   preflight; owned; stock_display; verify_web
@@ -212,8 +251,10 @@ rm -f \"\$before\" \"\$after\"
   echo 'PASS flash readback. Reboot validation still required.';;
  remove)
   [[ ${2:-} == --confirm-remove ]] || fail 'Usage: stock90.sh remove --confirm-remove'
-  preflight; owned; stock_display
-  if r 'test -f /etc/persistent/utr-enhanced/stock90-cron'; then
+  preflight; lock_trial123; owned; stock_display
+  marker=$(r 'if [ -e /etc/persistent/utr-enhanced/stock90-cron ] || [ -L /etc/persistent/utr-enhanced/stock90-cron ]; then echo yes; else echo no; fi') || fail 'Could not inspect cron marker'
+  [[ "$marker" == yes || "$marker" == no ]] || fail 'Unknown cron marker state'
+  if [[ "$marker" == yes ]]; then
     [[ "$FIRMWARE" == BZ.6.6.118 ]] || fail 'Cron marker found on experimental firmware. Review the saved installation before recovery.'
     old=$(r 'cat /etc/persistent/utr-enhanced/stock90-cron') || fail 'Could not read the saved cron state'
     r 'cat /tmp/system.cfg' > "$S/before" || fail 'Could not read the native configuration'
@@ -244,6 +285,9 @@ printf '%s\n' \"\$backup\"
 " || fail 'Removal flash write did not complete'
     r 'set -e; umask 077; V=$(mktemp -d /tmp/utr90-verify.XXXXXX); trap '\''rm -rf "$V"'\'' EXIT; cfgmtd -r -f "$V/system.cfg" -p "$V/" >/dev/null; test ! -e "$V/persistent/utr-enhanced"; ! grep -Fq "/etc/persistent/utr-enhanced/service.sh" "$V/system.cfg"' || fail 'Removal flash readback failed'
   else
+    if [[ "$FIRMWARE" == BZ.6.6.123 ]]; then
+      r 'set -eu; umask 077; V=$(mktemp -d /tmp/utr123-check.XXXXXX); trap '\''rm -rf "$V"'\'' EXIT; cfgmtd -r -f "$V/system.cfg" -p "$V/" >/dev/null; for f in /tmp/system.cfg "$V/system.cfg"; do test -s "$f"; if grep -Fq /etc/persistent/utr-enhanced "$f"; then exit 1; fi; done' || fail 'Could not read flash or an unowned startup reference remains'
+    fi
     # A native operation may have persisted the trial. Detect this before removing it.
     saved=$(r 'set -euo pipefail; umask 077; V=$(mktemp -d /tmp/utr90-verify.XXXXXX); trap '\''rm -rf "$V"'\'' EXIT; cfgmtd -r -f "$V/system.cfg" -p "$V/" >/dev/null; if [ -e "$V/persistent/utr-enhanced" ]; then test "$(cat "$V/persistent/utr-enhanced/stock90-owner")" = utr-stock-candidate-1; if grep -Fq "/etc/persistent/utr-enhanced/service.sh" "$V/system.cfg"; then echo "Flash contains the service command but stock90-cron is missing. Refusing removal." >&2; exit 1; fi; echo yes; else echo no; fi') || fail 'Could not read flash to see whether this trial was saved'
     [[ "$saved" == yes || "$saved" == no ]] || fail 'Unrecognized flash readback'
@@ -272,5 +316,5 @@ printf '%s\n' \"\$backup\"
   fi
   r '! netstat -lnt | grep -Eq ":(8443|8080)[[:space:]]"' || fail 'Listeners are still bound after removal'
   echo 'PASS listeners removed. Native configuration changes explicitly made during usage are not reverted. Reboot to reset runtime driver settings.';;
- *) echo 'Usage: stock90.sh check | trial RUNTIME_DIRECTORY --confirm-stock | commit --confirm-flash | remove --confirm-remove'; exit 2;;
+ *) echo 'Usage: stock90.sh check | trial RUNTIME_DIRECTORY --confirm-stock | commit --confirm-flash | remove --confirm-remove | persist123 BACKUP --confirm-persist123 | uninstall123 BACKUP --confirm-uninstall123'; exit 2;;
 esac
