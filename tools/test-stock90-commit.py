@@ -6,6 +6,7 @@ This test does not open a socket and does not contact a router.
 """
 import base64
 import binascii
+import fcntl
 import gzip
 import os
 import re
@@ -196,7 +197,7 @@ sys.exit(4)
 '''
 
 ROUTER_PY = r'''#!/usr/bin/python3
-import os, shutil, sys
+import fcntl, os, shutil, signal, sys
 from pathlib import Path
 name = Path(sys.argv[0]).name
 root = Path(os.environ.get('MOCK_ROOT', '/'))
@@ -245,15 +246,24 @@ def cfgmtd():
             shutil.rmtree(persisted)
         shutil.copytree(source / 'persistent', persisted)
         shutil.copy2(source / 'system.cfg', src)
+        if source == flash and (root / 'sim/corrupt-readback').exists():
+            with src.open('ab') as out:
+                out.write(b'changed-readback=1\n')
         return
     sys.exit(2)
 
 if name == 'cfgmtd':
     cfgmtd()
 elif name == 'netstat':
-    if (root / 'sim' / 'listeners-up').exists():
-        print('tcp        0      0 192.168.29.1:8443      0.0.0.0:*               LISTEN')
-        print('tcp        0      0 127.0.0.1:8080         0.0.0.0:*               LISTEN')
+    if (root / 'sim/listeners-up').exists():
+        for exe, addr in [('utr-web', '127.0.0.1:8080'), ('utr-gateway-lan', '192.168.29.1:8443')]:
+            owner = ''
+            if '-lntp' in sys.argv:
+                pidfile = root / 'sim' / (exe + '.pid')
+                if not pidfile.exists():
+                    continue
+                owner = pidfile.read_text().strip() + '/' + exe
+            print('tcp 0 0', addr, '0.0.0.0:* LISTEN', owner)
 elif name == 'pidof':
     custom = {'utr40-render', 'utr40-guard', 'utr94-boot'}
     if any(arg in custom for arg in sys.argv[1:]):
@@ -271,8 +281,29 @@ elif name == 'iwpriv':
 elif name == 'ethtool':
     print('generic-receive-offload: off')
 elif name in ('iptables', 'ip6tables'):
+    state = root / 'sim' / (name + '.rules')
+    if state.exists():
+        lines = state.read_text().splitlines()
+        args = sys.argv[1:]
+        if args == ['-S']:
+            print('\n'.join(lines))
+            sys.exit(0)
+        if args[0] in ('-D', '-X'):
+            line = ' '.join((['-A'] if args[0] == '-D' else ['-N']) + args[1:])
+            if line not in lines:
+                sys.exit(1)
+            lines.remove(line)
+            state.write_text('\n'.join(lines) + '\n')
+            sys.exit(0)
     sys.exit(0 if sys.argv[1:] == ['-S', 'INPUT'] else 1)
 elif name == 'killall':
+    if 'utr-web' in sys.argv and (root / 'sim/unrelated.pid').exists():
+        os.kill(int((root / 'sim/unrelated.pid').read_text()), signal.SIGTERM)
+    for listener in ('utr-web', 'utr-gateway-lan'):
+        pidfile = root / 'sim' / (listener + '.pid')
+        if listener in sys.argv[1:] and pidfile.exists():
+            os.kill(int(pidfile.read_text()), signal.SIGTERM)
+            pidfile.unlink()
     if any(arg in ('utr-web', 'utr-gateway-lan') for arg in sys.argv[1:]):
         stamp = root / 'sim' / 'listeners-up'
         if stamp.exists():
@@ -409,7 +440,32 @@ def build_bundle(path):
     (v05 / 'health09.sh').write_text(
         '#!/bin/sh\n# UTR_RC3_GUARD_BEGIN\ncase "${1:-}" in --guard-only|--guard-check) exit 0;; esac\nexit 0\n'
     )
-    (path / 'service.sh').write_text('#!/bin/sh\ntouch /sim/listeners-up\nexit 0\n')
+    (path / 'service.sh').write_text(r'''#!/bin/sh
+set -e
+if [ -e /sim/locked-watchdog ]; then
+    exec 8>>/var/run/utr-enhanced.lock
+    flock -n 8
+    trap 'exec 8>&-; touch /sim/watchdog-stopped; exit 0' TERM
+    echo "$$" > /var/run/utr-enhanced.pid
+    mkdir -p "/proc/$$/fd"
+    ln -s /bin/sh "/proc/$$/exe"
+    ln -s /var/run/utr-enhanced.lock "/proc/$$/fd/8"
+    printf '%s\0' /bin/sh "$0" > "/proc/$$/cmdline"
+fi
+if [ -e /sim/strict-listeners ]; then
+    for listener in utr-web utr-gateway-lan; do
+        /opt/mock/bin/listener "$listener" </dev/null >/dev/null 2>&1 &
+        pid=$!
+        while [ ! -f "/sim/$listener.pid" ]; do kill -0 "$pid"; sleep 0.05; done
+    done
+fi
+if [ -e /sim/locked-watchdog ]; then
+    touch /sim/listeners-up
+    wait
+else
+    touch /sim/listeners-up
+fi
+''')
     with (path / 'SHA256SUMS').open('w') as sums:
         subprocess.run(
             [sys.executable, str(ROOT / 'tools/runtime-manifest.py')],
@@ -419,7 +475,7 @@ def build_bundle(path):
 
 def prepare_fake(fake):
     for rel in (
-        'etc/persistent', 'tmp', 'proc/123', 'proc/124', 'dev', 'bin', 'lib', 'lib64',
+        'etc/persistent', 'var/run', 'tmp', 'proc/123', 'proc/124', 'dev', 'bin', 'lib', 'lib64',
         'usr/bin', 'usr/lib', 'usr/lib64', 'usr/etc', 'etc/alternatives', 'opt/mock/bin', 'sim', 'sbin',
     ):
         (fake / rel).mkdir(parents=True, exist_ok=True)
@@ -438,6 +494,32 @@ def prepare_fake(fake):
     for name in ('null', 'fb0', 'urandom'):
         (fake / 'dev' / name).touch()
     mock = fake / 'opt/mock/bin'
+    write_exec(mock / 'listener', r'''#!/usr/bin/python3
+import fcntl, os, signal, sys
+from pathlib import Path
+listener = sys.argv[1]
+pid = os.getpid()
+proc = Path('/proc') / str(pid)
+proc.mkdir(exist_ok=True)
+exe = '/tmp/utr-web' if listener == 'utr-web' else '/etc/persistent/utr-enhanced/v05/utr-gateway-lan'
+(proc / 'exe').symlink_to(exe)
+pidfile = Path('/sim') / (listener + '.pid')
+def stop(*args):
+    if Path('/sim/watchdog-stopped').exists():
+        with open('/var/run/utr-enhanced.lock', 'a') as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                Path('/sim/inherited-lock-held').touch()
+    pidfile.unlink()
+    if not any(Path('/sim').glob('utr-*.pid')):
+        Path('/sim/listeners-up').unlink(missing_ok=True)
+    sys.exit(0)
+signal.signal(signal.SIGTERM, stop)
+pidfile.write_text(str(pid))
+signal.alarm(180)
+signal.pause()
+''')
     write_exec(mock / 'curl', CURL_PY)
     write_exec(mock / 'router.py', ROUTER_PY)
     for name in ('iptables', 'ip6tables', 'netstat', 'pidof', 'ip', 'iwpriv', 'ethtool', 'cfgmtd', 'killall'):
@@ -563,7 +645,8 @@ def experimental_trial():
         (checkout / 'src/runtime').mkdir(parents=True)
         (checkout / 'web').mkdir()
         (checkout / 'tools').mkdir()
-        for name in ('stock90.sh', 'runtime-manifest.py', 'storage-budget.sh'):
+        for name in ('stock90.sh', 'runtime-manifest.py', 'storage-budget.sh', 'qualify123.sh',
+                     'qualify123-device.sh', 'qualification123.py'):
             shutil.copy2(ROOT / 'tools' / name, checkout / 'tools' / name)
         shutil.copy2(ROOT / 'install.sh', checkout)
         for script in [bundle / 'service.sh', *(bundle / 'v05').glob('*.sh')]:
@@ -619,6 +702,206 @@ def experimental_trial():
         require(not (fake / 'etc/persistent/utr-enhanced').exists(), 'experimental cleanup failed')
         require(not (fake / 'sim/flash').exists(), 'experimental flow wrote flash')
         require((fake / 'tmp/system.cfg').read_bytes() == original_cfg, 'experimental flow changed config')
+        write_exec(loader, '#!/bin/sh\nexit 0\n')
+        (checkout / 'build/host').mkdir(parents=True)
+        for binary in ('utr-web.gz', 'utr-gateway-lan'):
+            shutil.copy2(bundle / 'v05' / binary, checkout / 'build/host' / binary)
+        trial = run([install, 'trial', str(bundle), '--confirm-stock'], opted)
+        backup = Path(trial.stdout.split('private backup: ')[1].splitlines()[0])
+        commit = [install, 'persist123', str(backup), '--confirm-persist123']
+        remove = [install, 'uninstall123', str(backup), '--confirm-uninstall123']
+        require(run(commit[:-1], opted, check=False).returncode, 'missing confirmation accepted')
+        require(run(remove, opted, check=False).returncode, 'trial removed as committed')
+        version.write_text('BZ.6.6.118\n')
+        require(run(commit, opted, check=False).returncode, 'qualification crossed firmware gates')
+        version.write_text('BZ.6.6.123\n')
+        op = fake / 'tmp/utr123-operation'
+        op.mkdir()
+        require(run(commit, opted, check=False).returncode, 'interrupted operation ignored')
+        op.rmdir()
+        live_cfg = fake / 'tmp/system.cfg'
+        live_cfg.write_bytes(original_cfg + b'changed=1\n')
+        require(run(commit, opted, check=False).returncode, 'stale native baseline accepted')
+        require(not (fake / 'sim/flash').exists(), 'stale trial wrote flash')
+        # Restore this fixture to its pre-attempt snapshot for the next injection.
+        live_cfg.write_bytes(original_cfg)
+        shutil.rmtree(backup / 'commit')
+        shutil.rmtree(op)
+        unexpected = app / 'v05/unreviewed.sh'
+        unexpected.touch()
+        require(run(commit, opted, check=False).returncode, 'unreviewed runtime file accepted')
+        require(not (fake / 'sim/flash').exists(), 'unreviewed runtime wrote flash')
+        unexpected.unlink()
+        shutil.rmtree(backup / 'commit')
+        shutil.rmtree(op)
+        # Drive the shared reserve check with a simulated oversized measurement.
+        # The real storage ceiling and reserve remain unchanged.
+        mock_wc = fake / 'opt/mock/bin/wc'
+        # The fixture has a fake /proc. Identify the compressed input by its gzip
+        # signature without depending on kernel fd paths.
+        write_exec(mock_wc, '#!/usr/bin/python3\nimport sys\ndata=sys.stdin.buffer.read()\n'
+                   'print(380001 if data.startswith(bytes.fromhex("1f8b")) else len(data))\n')
+        refused = run(commit, opted, check=False)
+        require(refused.returncode and 'storage precheck failed' in refused.stderr, 'reserve bypassed')
+        require(not cron.exists() and not (fake / 'sim/flash').exists(), 'storage refusal changed state')
+        mock_wc.unlink()
+        shutil.rmtree(backup / 'commit')
+        shutil.rmtree(op)
+        guard = ['-N UTR_RC3', '-A INPUT -j UTR_RC3',
+                 '-A UTR_RC3 -i lo -j RETURN', '-A UTR_RC3 -i br-lan -j RETURN']
+        guard += [f'-A UTR_RC3 -p tcp -m tcp --dport {port} -j DROP' for port in (22, 8080, 8443)]
+        v05 = ['-N UTR_V05', '-A INPUT -p tcp -m tcp --dport 8443 -j UTR_V05',
+               '-A UTR_V05 -s 192.168.29.0/24 -i br-lan -j ACCEPT', '-A UTR_V05 -j DROP']
+        def restore_firewall():
+            for family, rules in [('iptables', guard + v05), ('ip6tables', guard)]:
+                (fake / 'sim' / (family + '.rules')).write_text('\n'.join(rules) + '\n')
+        restore_firewall()
+        rules = fake / 'sim/iptables.rules'
+        with rules.open('a') as table:
+            table.write('-A UTR_V05 -j RETURN\n')
+        refused = run(commit, opted, check=False)
+        require(refused.returncode and 'Pre-write check failed' in refused.stderr
+                and not (fake / 'sim/flash').exists() and not cron.exists()
+                and not (backup / 'commit/verified').exists(), 'commit accepted firewall drift')
+        restore_firewall()
+        shutil.rmtree(backup / 'commit')
+        shutil.rmtree(op)
+        (fake / 'sim/fail-write').touch()
+        refused = run(commit, opted, check=False)
+        require(refused.returncode and 'Original flash verified' in refused.stderr and
+                not (backup / 'commit/verified').exists(), 'failed write outcome: ' + refused.stderr[-400:])
+        require(live_cfg.read_bytes() == original_cfg and not cron.exists(), 'RAM rollback failed')
+        require(run(commit, opted, check=False).returncode, 'interrupted write retried')
+        (fake / 'sim/fail-write').unlink()
+        shutil.rmtree(backup / 'commit')
+        shutil.rmtree(op)
+        # Report success from cfgmtd -w, then return inconsistent readback.
+        corrupt = fake / 'sim/corrupt-readback'
+        corrupt.touch()
+        refused = run(commit, opted, check=False)
+        require(refused.returncode and (fake / 'sim/flash').exists(), 'readback injection missed write')
+        require(not (backup / 'commit/verified').exists() and op.exists(), 'bad readback verified')
+        require(run(remove, opted, check=False).returncode, 'uncertain flash allowed removal')
+        # Restore the simulated pre-commit image, never write compensating flash.
+        corrupt.unlink()
+        shutil.rmtree(fake / 'sim/flash')
+        live_cfg.write_bytes(original_cfg)
+        cron.unlink()
+        shutil.rmtree(backup / 'commit')
+        shutil.rmtree(op)
+        run(commit, opted)
+        flash = fake / 'sim/flash'
+        require_native((flash / 'system.cfg').read_text(), 'experimental commit')
+        require((backup / 'commit/verified').is_file(), 'missing commit receipt')
+        cfg = (flash / 'system.cfg').read_bytes()
+        (flash / 'system.cfg').write_bytes(cfg.replace(b'cron.1.user=ui', b'cron.1.user=other'))
+        require(run(remove, opted, check=False).returncode, 'external flash cron edit accepted')
+        require((fake / 'sim/listeners-up').exists(), 'ambiguous removal stopped service')
+        (flash / 'system.cfg').write_bytes(cfg)
+        shutil.rmtree(backup / 'removal')
+        shutil.rmtree(op)
+        (fake / 'sim/strict-listeners').touch()
+        run(['ssh', 'utr', '/etc/persistent/utr-enhanced/service.sh'], opted)
+        for family, extra in [('iptables', '-A UTR_V05 -j RETURN'),
+                              ('iptables', '-A OUTPUT -g UTR_V05'), ('ip6tables', '-A OUTPUT -j UTR_RC3')]:
+            rules = fake / 'sim' / (family + '.rules')
+            drift = rules.read_text() + extra + '\n'
+            rules.write_text(drift)
+            refused = run(remove, opted, check=False)
+            require(refused.returncode and 'Could not stop the owned service' in refused.stderr
+                    and rules.read_text() == drift and (app / 'service.sh').exists(),
+                    'firewall drift changed live rules or stopped service')
+            restore_firewall()
+            shutil.rmtree(backup / 'removal')
+            shutil.rmtree(op)
+        pid = (fake / 'sim/utr-web.pid').read_text()
+        exe = fake / 'proc' / pid / 'exe'
+        exe.unlink()
+        exe.symlink_to('/other/utr-web')
+        refused = run(remove, opted, check=False)
+        require(refused.returncode and (app / 'service.sh').exists(), 'foreign listener accepted')
+        os.kill(int(pid), 0)
+        exe.unlink()
+        exe.symlink_to('/tmp/utr-web')
+        shutil.rmtree(backup / 'removal')
+        shutil.rmtree(op)
+        watchdog_pid = fake / 'var/run/utr-enhanced.pid'
+        watchdog_pid.write_text(pid)  # Live listener, stale watchdog identity.
+        tables = {path: path.read_bytes() for path in (fake / 'sim').glob('*.rules')}
+        refused = run(remove, opted, check=False)
+        require(refused.returncode and 'Could not stop the owned service' in refused.stderr
+                and (app / 'service.sh').is_file(), 'stale watchdog disabled startup')
+        for listener in ('utr-web', 'utr-gateway-lan'):
+            os.kill(int((fake / 'sim' / (listener + '.pid')).read_text()), 0)
+        require(all(path.read_bytes() == data for path, data in tables.items())
+                and (flash / 'system.cfg').read_bytes() == cfg
+                and (flash / 'persistent/utr-enhanced/service.sh').is_file(),
+                'stale watchdog refusal changed firewall or flash')
+        watchdog_pid.unlink()
+        shutil.rmtree(backup / 'removal')
+        shutil.rmtree(op)
+        # An independent holder survives listener shutdown. Stop before staging removal.
+        lock_path = fake / 'var/run/utr-enhanced.lock'
+        with lock_path.open('a') as holder:
+            fcntl.flock(holder, fcntl.LOCK_EX)
+            refused = run(remove, opted, check=False)
+        require(refused.returncode and 'Could not stop the owned service' in refused.stderr,
+                'removal accepted a busy watchdog lock')
+        require(live_cfg.read_bytes() == cfg and (flash / 'persistent/utr-enhanced').is_dir(),
+                'busy watchdog lock allowed removal staging')
+        require(op.exists() and not (backup / 'removal/verified').exists(),
+                'busy watchdog lock released the removal journal')
+        (app / 'service.sh.disabled').rename(app / 'service.sh')
+        run(['ssh', 'utr', '/etc/persistent/utr-enhanced/service.sh'], opted)
+        shutil.rmtree(backup / 'removal')
+        shutil.rmtree(op)
+        (fake / 'sim/fail-write').touch()
+        refused = run(remove, opted, check=False)
+        require(refused.returncode and 'Original flash verified' in refused.stderr,
+                'refused removal lacked verified rollback')
+        require(live_cfg.read_bytes() == cfg and (app / 'service.sh.disabled').exists(),
+                'removal rollback lost config or enabled the stopped service')
+        require(not (backup / 'removal/verified').exists() and op.exists(),
+                'ambiguous removal cleared its journal')
+        require(run(remove, opted, check=False).returncode, 'unverified removal retried')
+        # Reload only the simulated router from its known, verified flash image.
+        (fake / 'sim/fail-write').unlink()
+        shutil.rmtree(app)
+        shutil.copytree(flash / 'persistent/utr-enhanced', app)
+        shutil.rmtree(backup / 'removal')
+        shutil.rmtree(op)
+        restore_firewall()
+        (fake / 'sim/locked-watchdog').touch()
+        run(['ssh', 'utr', 'nohup /etc/persistent/utr-enhanced/service.sh >/dev/null 2>&1 </dev/null &'], opted)
+        records = [watchdog_pid, fake / 'sim/utr-web.pid', fake / 'sim/utr-gateway-lan.pid']
+        deadline = time.monotonic() + 5
+        while not all(record.is_file() and record.read_text().strip().isdigit() for record in records):
+            require(time.monotonic() < deadline, 'watchdog and listeners failed to start')
+            time.sleep(0.05)
+        lock_check = ['flock', '-n', str(lock_path), 'true']
+        require(run(lock_check, opted, check=False).returncode == 1, 'watchdog lock was free')
+        unrelated = work / 'utr-web'
+        shutil.copy2(shutil.which('sleep'), unrelated)
+        with subprocess.Popen([unrelated, '120']) as other:
+            try:
+                (fake / 'sim/unrelated.pid').write_text(str(other.pid))
+                run(remove, opted)
+                require(other.poll() is None, 'same-name unrelated process was signalled')
+            finally:
+                other.terminate()
+        require((fake / 'sim/inherited-lock-held').exists(),
+                'listeners did not retain the stopped watchdog lock')
+        run(lock_check, opted)
+        wait_listeners(fake, False)
+        for listener in ('utr-web', 'utr-gateway-lan'):
+            require(not (fake / 'sim' / (listener + '.pid')).exists(), listener + ' survived removal')
+        require((flash / 'system.cfg').read_bytes() == original_cfg, 'removal changed native bytes')
+        require(not (flash / 'persistent/utr-enhanced').exists(), 'removal left persistent app')
+        for family in ('iptables', 'ip6tables'):
+            require(not (fake / 'sim' / (family + '.rules')).read_text().strip(),
+                    family + ' retained owned rules')
+        require((backup / 'removal/verified').is_file(), 'missing removal receipt')
+        print('PASS simulated BZ.6.6.123 opt-in, refusal, rollback, readback and owned removal')
 
 
 def main():
