@@ -12,6 +12,8 @@ UTR Enhanced is an unofficial local HTTPS dashboard and LCD renderer for the Uni
 
 **Latest prebuilt installer: v0.9.0-beta.3.** The Prebuilt installer badge downloads `utr-enhanced-beta3.tar.gz`. Use a spare router on firmware `BZ.6.6.118`. This archive was not run on a router. The supported migration from a stock-owned install is removal, then a fresh install. `v0.9.0-beta.2` is superseded. Verify the checksum, then trial, commit, and removal, using [INSTALL.md](INSTALL.md). Open limits are [SECURITY.md](SECURITY.md) and [docs/WAN-BOOT-SSH.md](docs/WAN-BOOT-SSH.md).
 
+For a temporary trial on standard UTR firmware `BZ.6.6.123`, build the current source checkout and follow the [experimental opt-in and removal procedure](BUILD.md#experimental-bz66123-trial). Physical hardware qualification is pending.
+
 **All releases.** The All releases badge opens the release list.
 
 [Install](INSTALL.md) · [Build from source](BUILD.md) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md)

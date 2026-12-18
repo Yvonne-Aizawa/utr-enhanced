@@ -135,7 +135,28 @@ cp web/lcd-recover40.sh "$HOME/utr-built-runtime/v05/lcd-recover40.sh"
 
 Use `install.sh` from the **same git checkout** that produced the bundle. SSH setup, the alias `utr`, and uid `0` are in [INSTALL.md](INSTALL.md). Do not point this installer at the extracted published archive.
 
-The commands are the same four the published guide uses:
+### Experimental BZ.6.6.123 trial
+
+Use a spare standard UTR and the **current checkout** for both the installer and the runtime. Complete the cross-build, assembly and manifest verification above. The published Beta 3 runtime predates these restrictions. Keep the runtime local pending redistribution clearance.
+
+The installer compares the staged shell scripts with this checkout as well as verifying the bundle manifest. On 6.6.123 it checks that the musl loader is executable and that `/usr/lib/libssl.so.1.1` is readable. The owner's read-only observations establish the loader path. TLS symbol compatibility and native API output still require the physical trial. During this trial the service skips Dropbear key reconciliation at startup and when applying radio settings.
+
+After completing the owner's baseline checks in [the hardware test plan](docs/SECURITY-TEST-PLAN.md#experimental-bz66123), run these on the **host** using the SSH alias for that router:
+
+```bash
+export UTR_EXPERIMENTAL_6_6_123=1
+./install.sh check
+./install.sh trial "$HOME/utr-built-runtime" --confirm-stock
+# Perform the temporary trial checks while retaining physical and LAN access.
+./install.sh remove --confirm-remove
+unset UTR_EXPERIMENTAL_6_6_123
+```
+
+Use the same opt-in and removal command after a failed trial if the installer created the owned directory. Keep the printed private backup and admin password on the host. Avoid native configuration saves, reboot and firmware changes during the trial. A native save can persist the staged directory. Removal reads flash before stopping the service. If readback fails, restore access and retry. If readback finds a saved installation or a cron marker, preserve the backup and arrange owner-reviewed recovery before rebooting. The experimental installer blocks flash commit, and the matching dashboard blocks Save settings to flash.
+
+### BZ.6.6.118 installation
+
+On this firmware the commands are:
 
 ```bash
 ./install.sh check

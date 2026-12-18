@@ -19,6 +19,7 @@ s = p.read_text()
 pat = r'^[ \t]*save\)[\s\S]*?;;[ \t]*$'
 new = f''' save)
    (set -eu; umask 077
+    [ "$(cat /etc/version)" = BZ.6.6.118 ] || {{ echo 'Dashboard flash save requires BZ.6.6.118'; exit 1; }}
     grep -Eq '^mtd10: 00100000 00010000 .cfg.$' /proc/mtd || {{ echo 'Unexpected flash layout; save refused'; exit 1; }}
     T=$(mktemp /tmp/utr90-save.XXXXXX); V=$(mktemp -d /tmp/utr90-verify.XXXXXX)
     trap 'rm -f "$T"; rm -rf "$V"' EXIT

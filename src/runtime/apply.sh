@@ -30,7 +30,7 @@ fi
 # leaves the other writer's file in place and does not append.
 K=/etc/persistent/.ssh/authorized_keys
 R=/etc/dropbear/authorized_keys
-if [ -s "$K" ]; then
+if [ -s "$K" ] && [ "$(cat /etc/version)" = BZ.6.6.118 ]; then
  umask 077
  mkdir -p /etc/dropbear
  _utr_keys_lock=${UTR_KEYS_LOCK:-/var/run/utr-keys.lock}
