@@ -6,6 +6,7 @@ This test does not open a socket and does not contact a router.
 """
 import base64
 import binascii
+import fcntl
 import gzip
 import os
 import re
@@ -196,7 +197,7 @@ sys.exit(4)
 '''
 
 ROUTER_PY = r'''#!/usr/bin/python3
-import os, shutil, sys
+import fcntl, os, shutil, signal, sys
 from pathlib import Path
 name = Path(sys.argv[0]).name
 root = Path(os.environ.get('MOCK_ROOT', '/'))
@@ -276,6 +277,17 @@ elif name == 'ethtool':
 elif name in ('iptables', 'ip6tables'):
     sys.exit(0 if sys.argv[1:] == ['-S', 'INPUT'] else 1)
 elif name == 'killall':
+    if (root / 'sim/utr-web.pid').exists() and (root / 'sim/watchdog-stopped').exists():
+        with (root / 'var/run/utr-enhanced.lock').open('a') as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                (root / 'sim/inherited-lock-held').touch()
+    for listener in ('utr-web', 'utr-gateway-lan'):
+        pidfile = root / 'sim' / (listener + '.pid')
+        if listener in sys.argv[1:] and pidfile.exists():
+            os.kill(int(pidfile.read_text()), signal.SIGTERM)
+            pidfile.unlink()
     if any(arg in ('utr-web', 'utr-gateway-lan') for arg in sys.argv[1:]):
         stamp = root / 'sim' / 'listeners-up'
         if stamp.exists():
@@ -412,7 +424,25 @@ def build_bundle(path):
     (v05 / 'health09.sh').write_text(
         '#!/bin/sh\n# UTR_RC3_GUARD_BEGIN\ncase "${1:-}" in --guard-only|--guard-check) exit 0;; esac\nexit 0\n'
     )
-    (path / 'service.sh').write_text('#!/bin/sh\ntouch /sim/listeners-up\nexit 0\n')
+    (path / 'service.sh').write_text(r'''#!/bin/sh
+set -e
+if [ -e /sim/locked-watchdog ]; then
+    exec 8>>/var/run/utr-enhanced.lock
+    flock -n 8
+    trap 'exec 8>&-; touch /sim/watchdog-stopped; exit 0' TERM
+    echo "$$" > /var/run/utr-enhanced.pid
+    mkdir -p "/proc/$$"
+    printf '%s\0' "$0" > "/proc/$$/cmdline"
+    for listener in utr-web utr-gateway-lan; do
+        sleep 120 &
+        echo "$!" > "/sim/$listener.pid"
+    done
+    touch /sim/listeners-up
+    wait
+else
+    touch /sim/listeners-up
+fi
+''')
     with (path / 'SHA256SUMS').open('w') as sums:
         subprocess.run(
             [sys.executable, str(ROOT / 'tools/runtime-manifest.py')],
@@ -422,7 +452,7 @@ def build_bundle(path):
 
 def prepare_fake(fake):
     for rel in (
-        'etc/persistent', 'tmp', 'proc/123', 'proc/124', 'dev', 'bin', 'lib', 'lib64',
+        'etc/persistent', 'var/run', 'tmp', 'proc/123', 'proc/124', 'dev', 'bin', 'lib', 'lib64',
         'usr/bin', 'usr/lib', 'usr/lib64', 'usr/etc', 'etc/alternatives', 'opt/mock/bin', 'sim', 'sbin',
     ):
         (fake / rel).mkdir(parents=True, exist_ok=True)
@@ -702,6 +732,21 @@ def experimental_trial():
         (flash / 'system.cfg').write_bytes(cfg)
         shutil.rmtree(backup / 'removal')
         shutil.rmtree(op)
+        # An independent holder survives listener shutdown. Stop before staging removal.
+        lock_path = fake / 'var/run/utr-enhanced.lock'
+        with lock_path.open('a') as holder:
+            fcntl.flock(holder, fcntl.LOCK_EX)
+            refused = run(remove, opted, check=False)
+        require(refused.returncode and 'Could not stop the owned service' in refused.stderr,
+                'removal accepted a busy watchdog lock')
+        require(live_cfg.read_bytes() == cfg and (flash / 'persistent/utr-enhanced').is_dir(),
+                'busy watchdog lock allowed removal staging')
+        require(op.exists() and not (backup / 'removal/verified').exists(),
+                'busy watchdog lock released the removal journal')
+        (app / 'service.sh.disabled').rename(app / 'service.sh')
+        run(['ssh', 'utr', '/etc/persistent/utr-enhanced/service.sh'], opted)
+        shutil.rmtree(backup / 'removal')
+        shutil.rmtree(op)
         (fake / 'sim/fail-write').touch()
         refused = run(remove, opted, check=False)
         require(refused.returncode and 'Original flash verified' in refused.stderr,
@@ -717,8 +762,17 @@ def experimental_trial():
         shutil.copytree(flash / 'persistent/utr-enhanced', app)
         shutil.rmtree(backup / 'removal')
         shutil.rmtree(op)
-        run(['ssh', 'utr', '/etc/persistent/utr-enhanced/service.sh'], opted)
+        (fake / 'sim/locked-watchdog').touch()
+        run(['ssh', 'utr', 'nohup /etc/persistent/utr-enhanced/service.sh >/dev/null 2>&1 </dev/null &'], opted)
+        lock_check = ['flock', '-n', str(lock_path), 'true']
+        require(run(lock_check, opted, check=False).returncode == 1, 'watchdog lock was free')
         run(remove, opted)
+        require((fake / 'sim/inherited-lock-held').exists(),
+                'listeners did not retain the stopped watchdog lock')
+        run(lock_check, opted)
+        wait_listeners(fake, False)
+        for listener in ('utr-web', 'utr-gateway-lan'):
+            require(not (fake / 'sim' / (listener + '.pid')).exists(), listener + ' survived removal')
         require((flash / 'system.cfg').read_bytes() == original_cfg, 'removal changed native bytes')
         require(not (flash / 'persistent/utr-enhanced').exists(), 'removal left persistent app')
         require((backup / 'removal/verified').is_file(), 'missing removal receipt')

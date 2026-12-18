@@ -70,8 +70,14 @@ stop_owned(){
  if [[ "$MODE" == uninstall123 ]]; then strict=1; fi
  r "strict=$strict;"'set -e; B=/etc/persistent/utr-enhanced; test "$(cat "$B/stock90-owner")" = utr-stock-candidate-1; if [ -x "$B/service.sh" ]; then mv "$B/service.sh" "$B/service.sh.disabled"; fi; P=/var/run/utr-enhanced.pid; if [ -r "$P" ]; then p=$(cat "$P"); case "$p" in ""|*[!0-9]*) exit 1;; esac; if [ -r /proc/$p/cmdline ] && tr "\000" " " < /proc/$p/cmdline | grep -Fq /etc/persistent/utr-enhanced/service.sh; then kill "$p"; fi; fi; sleep 7
  if [ "$strict" = 1 ]; then
-   if [ -e /var/run/utr-enhanced.lock ]; then flock -n /var/run/utr-enhanced.lock true; fi
    killall utr-web utr-gateway-lan 2>/dev/null || true
+   # Listener children inherit the watchdog lock until they finish exiting.
+   retries=5
+   until flock -n /var/run/utr-enhanced.lock true; do
+     [ "$retries" -gt 0 ] || exit 1
+     retries=$((retries - 1))
+     sleep 1
+   done
    listeners=$(netstat -lnt)
    if echo "$listeners" | grep -Eq ":(8443|8080)[[:space:]]"; then exit 1; fi
  fi
