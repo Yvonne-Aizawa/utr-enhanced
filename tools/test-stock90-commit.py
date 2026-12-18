@@ -255,9 +255,15 @@ def cfgmtd():
 if name == 'cfgmtd':
     cfgmtd()
 elif name == 'netstat':
-    if (root / 'sim' / 'listeners-up').exists():
-        print('tcp        0      0 192.168.29.1:8443      0.0.0.0:*               LISTEN')
-        print('tcp        0      0 127.0.0.1:8080         0.0.0.0:*               LISTEN')
+    if (root / 'sim/listeners-up').exists():
+        for exe, addr in [('utr-web', '127.0.0.1:8080'), ('utr-gateway-lan', '192.168.29.1:8443')]:
+            owner = ''
+            if '-lntp' in sys.argv:
+                pidfile = root / 'sim' / (exe + '.pid')
+                if not pidfile.exists():
+                    continue
+                owner = pidfile.read_text().strip() + '/' + exe
+            print('tcp 0 0', addr, '0.0.0.0:* LISTEN', owner)
 elif name == 'pidof':
     custom = {'utr40-render', 'utr40-guard', 'utr94-boot'}
     if any(arg in custom for arg in sys.argv[1:]):
@@ -275,14 +281,24 @@ elif name == 'iwpriv':
 elif name == 'ethtool':
     print('generic-receive-offload: off')
 elif name in ('iptables', 'ip6tables'):
+    state = root / 'sim' / (name + '.rules')
+    if state.exists():
+        lines = state.read_text().splitlines()
+        args = sys.argv[1:]
+        if args == ['-S']:
+            print('\n'.join(lines))
+            sys.exit(0)
+        if args[0] in ('-D', '-X'):
+            line = ' '.join((['-A'] if args[0] == '-D' else ['-N']) + args[1:])
+            if line not in lines:
+                sys.exit(1)
+            lines.remove(line)
+            state.write_text('\n'.join(lines) + '\n')
+            sys.exit(0)
     sys.exit(0 if sys.argv[1:] == ['-S', 'INPUT'] else 1)
 elif name == 'killall':
-    if (root / 'sim/utr-web.pid').exists() and (root / 'sim/watchdog-stopped').exists():
-        with (root / 'var/run/utr-enhanced.lock').open('a') as lock:
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                (root / 'sim/inherited-lock-held').touch()
+    if 'utr-web' in sys.argv and (root / 'sim/unrelated.pid').exists():
+        os.kill(int((root / 'sim/unrelated.pid').read_text()), signal.SIGTERM)
     for listener in ('utr-web', 'utr-gateway-lan'):
         pidfile = root / 'sim' / (listener + '.pid')
         if listener in sys.argv[1:] and pidfile.exists():
@@ -431,12 +447,19 @@ if [ -e /sim/locked-watchdog ]; then
     flock -n 8
     trap 'exec 8>&-; touch /sim/watchdog-stopped; exit 0' TERM
     echo "$$" > /var/run/utr-enhanced.pid
-    mkdir -p "/proc/$$"
-    printf '%s\0' "$0" > "/proc/$$/cmdline"
+    mkdir -p "/proc/$$/fd"
+    ln -s /bin/sh "/proc/$$/exe"
+    ln -s /var/run/utr-enhanced.lock "/proc/$$/fd/8"
+    printf '%s\0' /bin/sh "$0" > "/proc/$$/cmdline"
+fi
+if [ -e /sim/strict-listeners ]; then
     for listener in utr-web utr-gateway-lan; do
-        sleep 120 &
-        echo "$!" > "/sim/$listener.pid"
+        /opt/mock/bin/listener "$listener" </dev/null >/dev/null 2>&1 &
+        pid=$!
+        while [ ! -f "/sim/$listener.pid" ]; do kill -0 "$pid"; sleep 0.05; done
     done
+fi
+if [ -e /sim/locked-watchdog ]; then
     touch /sim/listeners-up
     wait
 else
@@ -471,6 +494,32 @@ def prepare_fake(fake):
     for name in ('null', 'fb0', 'urandom'):
         (fake / 'dev' / name).touch()
     mock = fake / 'opt/mock/bin'
+    write_exec(mock / 'listener', r'''#!/usr/bin/python3
+import fcntl, os, signal, sys
+from pathlib import Path
+listener = sys.argv[1]
+pid = os.getpid()
+proc = Path('/proc') / str(pid)
+proc.mkdir(exist_ok=True)
+exe = '/tmp/utr-web' if listener == 'utr-web' else '/etc/persistent/utr-enhanced/v05/utr-gateway-lan'
+(proc / 'exe').symlink_to(exe)
+pidfile = Path('/sim') / (listener + '.pid')
+def stop(*args):
+    if Path('/sim/watchdog-stopped').exists():
+        with open('/var/run/utr-enhanced.lock', 'a') as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                Path('/sim/inherited-lock-held').touch()
+    pidfile.unlink()
+    if not any(Path('/sim').glob('utr-*.pid')):
+        Path('/sim/listeners-up').unlink(missing_ok=True)
+    sys.exit(0)
+signal.signal(signal.SIGTERM, stop)
+pidfile.write_text(str(pid))
+signal.alarm(180)
+signal.pause()
+''')
     write_exec(mock / 'curl', CURL_PY)
     write_exec(mock / 'router.py', ROUTER_PY)
     for name in ('iptables', 'ip6tables', 'netstat', 'pidof', 'ip', 'iwpriv', 'ethtool', 'cfgmtd', 'killall'):
@@ -732,6 +781,40 @@ def experimental_trial():
         (flash / 'system.cfg').write_bytes(cfg)
         shutil.rmtree(backup / 'removal')
         shutil.rmtree(op)
+        guard = ['-N UTR_RC3', '-A INPUT -j UTR_RC3',
+                 '-A UTR_RC3 -i lo -j RETURN', '-A UTR_RC3 -i br-lan -j RETURN']
+        guard += [f'-A UTR_RC3 -p tcp -m tcp --dport {port} -j DROP' for port in (22, 8080, 8443)]
+        v05 = ['-N UTR_V05', '-A INPUT -p tcp -m tcp --dport 8443 -j UTR_V05',
+               '-A UTR_V05 -s 192.168.29.0/24 -i br-lan -j ACCEPT', '-A UTR_V05 -j DROP']
+        def restore_firewall():
+            for family, rules in [('iptables', guard + v05), ('ip6tables', guard)]:
+                (fake / 'sim' / (family + '.rules')).write_text('\n'.join(rules) + '\n')
+        restore_firewall()
+        (fake / 'sim/strict-listeners').touch()
+        run(['ssh', 'utr', '/etc/persistent/utr-enhanced/service.sh'], opted)
+        for family, extra in [('iptables', '-A UTR_V05 -j RETURN'),
+                              ('iptables', '-A OUTPUT -g UTR_V05'), ('ip6tables', '-A OUTPUT -j UTR_RC3')]:
+            rules = fake / 'sim' / (family + '.rules')
+            drift = rules.read_text() + extra + '\n'
+            rules.write_text(drift)
+            refused = run(remove, opted, check=False)
+            require(refused.returncode and 'Could not stop the owned service' in refused.stderr
+                    and rules.read_text() == drift and (app / 'service.sh').exists(),
+                    'firewall drift changed live rules or stopped service')
+            restore_firewall()
+            shutil.rmtree(backup / 'removal')
+            shutil.rmtree(op)
+        pid = (fake / 'sim/utr-web.pid').read_text()
+        exe = fake / 'proc' / pid / 'exe'
+        exe.unlink()
+        exe.symlink_to('/other/utr-web')
+        refused = run(remove, opted, check=False)
+        require(refused.returncode and (app / 'service.sh').exists(), 'foreign listener accepted')
+        os.kill(int(pid), 0)
+        exe.unlink()
+        exe.symlink_to('/tmp/utr-web')
+        shutil.rmtree(backup / 'removal')
+        shutil.rmtree(op)
         # An independent holder survives listener shutdown. Stop before staging removal.
         lock_path = fake / 'var/run/utr-enhanced.lock'
         with lock_path.open('a') as holder:
@@ -762,11 +845,20 @@ def experimental_trial():
         shutil.copytree(flash / 'persistent/utr-enhanced', app)
         shutil.rmtree(backup / 'removal')
         shutil.rmtree(op)
+        restore_firewall()
         (fake / 'sim/locked-watchdog').touch()
         run(['ssh', 'utr', 'nohup /etc/persistent/utr-enhanced/service.sh >/dev/null 2>&1 </dev/null &'], opted)
         lock_check = ['flock', '-n', str(lock_path), 'true']
         require(run(lock_check, opted, check=False).returncode == 1, 'watchdog lock was free')
-        run(remove, opted)
+        unrelated = work / 'utr-web'
+        shutil.copy2(shutil.which('sleep'), unrelated)
+        with subprocess.Popen([unrelated, '120']) as other:
+            try:
+                (fake / 'sim/unrelated.pid').write_text(str(other.pid))
+                run(remove, opted)
+                require(other.poll() is None, 'same-name unrelated process was signalled')
+            finally:
+                other.terminate()
         require((fake / 'sim/inherited-lock-held').exists(),
                 'listeners did not retain the stopped watchdog lock')
         run(lock_check, opted)
@@ -775,6 +867,9 @@ def experimental_trial():
             require(not (fake / 'sim' / (listener + '.pid')).exists(), listener + ' survived removal')
         require((flash / 'system.cfg').read_bytes() == original_cfg, 'removal changed native bytes')
         require(not (flash / 'persistent/utr-enhanced').exists(), 'removal left persistent app')
+        for family in ('iptables', 'ip6tables'):
+            require(not (fake / 'sim' / (family + '.rules')).read_text().strip(),
+                    family + ' retained owned rules')
         require((backup / 'removal/verified').is_file(), 'missing removal receipt')
         print('PASS simulated BZ.6.6.123 opt-in, refusal, rollback, readback and owned removal')
 

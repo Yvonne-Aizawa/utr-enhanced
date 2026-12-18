@@ -66,21 +66,99 @@ stock_display(){
  fail 'Native LCD recovery not verified'
 }
 stop_owned(){
- local strict=0
- if [[ "$MODE" == uninstall123 ]]; then strict=1; fi
- r "strict=$strict;"'set -e; B=/etc/persistent/utr-enhanced; test "$(cat "$B/stock90-owner")" = utr-stock-candidate-1; if [ -x "$B/service.sh" ]; then mv "$B/service.sh" "$B/service.sh.disabled"; fi; P=/var/run/utr-enhanced.pid; if [ -r "$P" ]; then p=$(cat "$P"); case "$p" in ""|*[!0-9]*) exit 1;; esac; if [ -r /proc/$p/cmdline ] && tr "\000" " " < /proc/$p/cmdline | grep -Fq /etc/persistent/utr-enhanced/service.sh; then kill "$p"; fi; fi; sleep 7
- if [ "$strict" = 1 ]; then
-   killall utr-web utr-gateway-lan 2>/dev/null || true
-   # Listener children inherit the watchdog lock until they finish exiting.
-   retries=5
-   until flock -n /var/run/utr-enhanced.lock true; do
-     [ "$retries" -gt 0 ] || exit 1
-     retries=$((retries - 1))
-     sleep 1
-   done
-   listeners=$(netstat -lnt)
-   if echo "$listeners" | grep -Eq ":(8443|8080)[[:space:]]"; then exit 1; fi
+ if [[ "$MODE" == uninstall123 ]]; then
+   r "$(cat <<'STRICT_STOP'
+set -eu
+B=/etc/persistent/utr-enhanced
+P=/var/run/utr-enhanced.pid
+test "$(cat "$B/stock90-owner")" = utr-stock-candidate-1
+
+# Compare every chain rule and every jump/goto reference in the filter table.
+chain_rules(){
+ if [ "$1" = UTR_V05 ]; then
+   echo "-A UTR_V05 -s 192.168.29.0/24 -i br-lan -j ACCEPT"
+   echo "-A UTR_V05 -j DROP"
+ else
+   for interface in lo br-lan; do echo "-A UTR_RC3 -i $interface -j RETURN"; done
+   for port in 22 8080 8443; do echo "-A UTR_RC3 -p tcp -m tcp --dport $port -j DROP"; done
  fi
+}
+jump(){
+ case "$1" in
+   UTR_V05) echo "-A INPUT -p tcp -m tcp --dport 8443 -j UTR_V05";;
+   UTR_RC3) echo "-A INPUT -j UTR_RC3";;
+ esac
+}
+check_chain(){
+ table=$("$1" -S) || return 1
+ rules=$(printf '%s\n' "$table" | awk -v c="$2" '$2==c && ($1=="-N" || $1=="-A")')
+ refs=$(printf '%s\n' "$table" | awk -v c="$2" '{for(i=1;i<NF;i++) if(($i=="-j" || $i=="-g") && $(i+1)==c) print}')
+ [ "$rules" = "$(echo "-N $2"; chain_rules "$2")" ] && [ "$refs" = "$(jump "$2")" ]
+}
+check_firewall(){
+ check_chain iptables UTR_V05 && check_chain iptables UTR_RC3 && check_chain ip6tables UTR_RC3
+}
+remove_chain(){
+ check_chain "$1" "$2"
+ # Exact deletions preserve any foreign rule inserted after inspection.
+ { jump "$2"; chain_rules "$2"; } | while read -r op rule; do
+   [ "$op" = -A ] || exit 1
+   "$1" -D $rule || exit 1
+ done
+ "$1" -X "$2"
+}
+listener_pid(){
+ listing=$(netstat -lntp) || return 1
+ pid=$(printf '%s\n' "$listing" | awk -v addr="$1" -v port="${1##*:}" '
+   $4 ~ (":" port "$") {
+     if ($4 != addr || $6 != "LISTEN" || $7 !~ /^[1-9][0-9]*\//) exit 1
+     split($7,a,"/"); pid=a[1]; n++
+   }
+   END {if(n!=1) exit 1; print pid}') || return 1
+ [ "$(readlink "/proc/$pid/exe")" = "$2" ] || return 1
+ echo "$pid"
+}
+web_pid(){ listener_pid 127.0.0.1:8080 /tmp/utr-web; }
+gateway_pid(){ listener_pid 192.168.29.1:8443 "$B/v05/utr-gateway-lan"; }
+check_firewall
+web=$(web_pid)
+gateway=$(gateway_pid)
+mv "$B/service.sh" "$B/service.sh.disabled"
+if [ -e "$P" ]; then
+ p=$(cat "$P")
+ case "$p" in ""|0*|*[!0-9]*) exit 1;; esac
+ [ "/proc/$p/exe" -ef /bin/sh ]
+ [ "/proc/$p/fd/8" -ef /var/run/utr-enhanced.lock ]
+ printf "%s\000" /bin/sh "$B/service.sh" | cmp -s - "/proc/$p/cmdline"
+ kill "$p"
+fi
+sleep 7
+[ "$(web_pid)" = "$web" ]
+[ "$(gateway_pid)" = "$gateway" ]
+kill "$gateway"
+[ "$(web_pid)" = "$web" ]
+kill "$web"
+exec 8>>/var/run/utr-enhanced.lock
+retries=5
+until flock -n 8; do
+ [ "$retries" -gt 0 ] || exit 1
+ retries=$((retries - 1))
+ sleep 1
+done
+listeners=$(netstat -lnt)
+if echo "$listeners" | grep -Eq ":(8443|8080)[[:space:]]"; then exit 1; fi
+exec 9>>/tmp/utr93-guard.lock
+flock -n 9
+check_firewall
+remove_chain iptables UTR_V05
+remove_chain iptables UTR_RC3
+remove_chain ip6tables UTR_RC3
+rm -f "$P"
+STRICT_STOP
+)" || fail 'Could not stop the owned service'
+   return
+ fi
+ r 'set -e; B=/etc/persistent/utr-enhanced; test "$(cat "$B/stock90-owner")" = utr-stock-candidate-1; if [ -x "$B/service.sh" ]; then mv "$B/service.sh" "$B/service.sh.disabled"; fi; P=/var/run/utr-enhanced.pid; if [ -r "$P" ]; then p=$(cat "$P"); case "$p" in ""|*[!0-9]*) exit 1;; esac; if [ -r /proc/$p/cmdline ] && tr "\000" " " < /proc/$p/cmdline | grep -Fq /etc/persistent/utr-enhanced/service.sh; then kill "$p"; fi; fi; sleep 7
  if grep -q UTR_RC3_GUARD_BEGIN "$B/v05/health09.sh"; then /bin/sh "$B/v05/health09.sh" --guard-remove; fi; killall utr-web utr-gateway-lan 2>/dev/null || true; rm -f "$P"; while iptables -C INPUT -p tcp --dport 8443 -j UTR_V05 2>/dev/null; do iptables -D INPUT -p tcp --dport 8443 -j UTR_V05; done; if iptables -L UTR_V05 -n >/dev/null 2>&1; then iptables -F UTR_V05; iptables -X UTR_V05; fi' || fail 'Could not stop the owned service'
 }
 sizecheck(){
