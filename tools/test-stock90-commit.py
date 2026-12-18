@@ -271,7 +271,7 @@ elif name == 'iwpriv':
 elif name == 'ethtool':
     print('generic-receive-offload: off')
 elif name in ('iptables', 'ip6tables'):
-    sys.exit(1)
+    sys.exit(0 if sys.argv[1:] == ['-S', 'INPUT'] else 1)
 elif name == 'killall':
     if any(arg in ('utr-web', 'utr-gateway-lan') for arg in sys.argv[1:]):
         stamp = root / 'sim' / 'listeners-up'
@@ -318,7 +318,10 @@ while i < len(args):
 if len(pos) != 2 or pos[0] != 'utr':
     sys.stderr.write('unexpected ssh args %r\n' % sys.argv)
     sys.exit(2)
-cmd = pos[1]
+# The simulator uses host libraries for the shell and Python.
+# Probe an isolated stand-in for the ARM loader without executing target code.
+cmd = pos[1].replace('/lib/ld-musl-arm.so.1', '/sim/ld-musl-arm.so.1')
+cmd = cmd.replace('/usr/lib/libssl.so.1.1', '/sim/libssl.so.1.1')
 with (fake / 'sim' / 'ssh.log').open('a') as fh:
     fh.write(cmd.replace('\n', ' | ')[:500] + '\n')
 data = b'' if sys.stdin.isatty() else sys.stdin.buffer.read()
@@ -544,6 +547,80 @@ def assert_migrated(fake, home):
     return token
 
 
+def experimental_trial():
+    with tempfile.TemporaryDirectory() as raw:
+        work = Path(raw)
+        fake = work / 'router'
+        bundle = work / 'bundle'
+        bins = work / 'bin'
+        bins.mkdir()
+        prepare_fake(fake)
+        build_bundle(bundle)
+        env = host_bin(fake, bins)
+        # Give this simulated checkout matching fixture scripts. Its service
+        # raises a listener flag and its guard runs against fake firewall tools.
+        checkout = work / 'checkout'
+        (checkout / 'src/runtime').mkdir(parents=True)
+        (checkout / 'web').mkdir()
+        (checkout / 'tools').mkdir()
+        for name in ('stock90.sh', 'runtime-manifest.py', 'storage-budget.sh'):
+            shutil.copy2(ROOT / 'tools' / name, checkout / 'tools' / name)
+        shutil.copy2(ROOT / 'install.sh', checkout)
+        for script in [bundle / 'service.sh', *(bundle / 'v05').glob('*.sh')]:
+            dest = 'web' if script.name == 'lcd-recover40.sh' else 'src/runtime'
+            shutil.copy2(script, checkout / dest / script.name)
+        install = str(checkout / 'install.sh')
+        original_cfg = (fake / 'tmp/system.cfg').read_bytes()
+        version = fake / 'etc/version'
+        opted = dict(env, UTR_EXPERIMENTAL_6_6_123='1')
+        for unsupported in ('BZ.6.6.124', 'BZ.6.6.123-extra'):
+            version.write_text(unsupported + '\n')
+            refused = run([install, 'check'], opted, check=False)
+            require(refused.returncode and 'Unsupported firmware' in refused.stderr, refused.stderr)
+        version.write_text('BZ.6.6.123\n')
+        refused = run([install, 'trial', str(bundle), '--confirm-stock'],
+                      dict(env, UTR_EXPERIMENTAL_6_6_123=''), check=False)
+        require(refused.returncode and 'requires UTR_EXPERIMENTAL' in refused.stderr, refused.stderr)
+        refused = run([install, 'check'], opted, check=False)
+        require(refused.returncode and 'prerequisites failed' in refused.stderr, refused.stderr)
+        loader = fake / 'sim/ld-musl-arm.so.1'
+        (fake / 'sim/libssl.so.1.1').touch()
+        write_exec(loader, '#!/bin/sh\nexit 0\n')
+        run([install, 'check'], opted)
+        expected = checkout / 'src/runtime/action.sh'
+        expected.write_text('# different checkout\n')
+        refused = run([install, 'trial', str(bundle), '--confirm-stock'], opted, check=False)
+        require(refused.returncode and 'same-checkout script' in refused.stderr, refused.stderr)
+        require(not (fake / 'etc/persistent/utr-enhanced').exists(), 'mismatch staged a trial')
+        shutil.copy2(bundle / 'v05/action.sh', expected)
+        run([install, 'trial', str(bundle), '--confirm-stock'], opted)
+        refused = run([install, 'commit', '--confirm-flash'], opted, check=False)
+        require(refused.returncode and 'commit is disabled' in refused.stderr, refused.stderr)
+        app = fake / 'etc/persistent/utr-enhanced'
+        cron = app / 'stock90-cron'
+        cron.write_text('disabled\n')
+        refused = run([install, 'remove', '--confirm-remove'], opted, check=False)
+        require(refused.returncode and 'Cron marker found' in refused.stderr, refused.stderr)
+        cron.unlink()
+        saved_app = fake / 'sim/factory/persistent/utr-enhanced'
+        saved_app.mkdir()
+        shutil.copy2(app / 'stock90-owner', saved_app)
+        refused = run([install, 'remove', '--confirm-remove'], opted, check=False)
+        require(refused.returncode and 'already present in flash' in refused.stderr, refused.stderr)
+        shutil.rmtree(saved_app)
+        factory_cfg = fake / 'sim/factory/system.cfg'
+        factory_cfg.rename(factory_cfg.with_suffix('.offline'))
+        refused = run([install, 'remove', '--confirm-remove'], opted, check=False)
+        require(refused.returncode and 'Could not read flash' in refused.stderr, refused.stderr)
+        require((fake / 'sim/listeners-up').exists(), 'readback failure stopped service')
+        factory_cfg.with_suffix('.offline').rename(factory_cfg)
+        loader.unlink()  # A broken runtime must still permit owned cleanup.
+        run([install, 'remove', '--confirm-remove'], opted)
+        require(not (fake / 'etc/persistent/utr-enhanced').exists(), 'experimental cleanup failed')
+        require(not (fake / 'sim/flash').exists(), 'experimental flow wrote flash')
+        require((fake / 'tmp/system.cfg').read_bytes() == original_cfg, 'experimental flow changed config')
+
+
 def main():
     audit_credential_consumers()
     require(len(P2) == 100 and len(SECRET) == 64 and len(NATIVE) == 14, 'fixture lengths drifted')
@@ -748,4 +825,5 @@ def stock_loopback():
 
 
 if __name__ == '__main__':
+    experimental_trial()
     main()

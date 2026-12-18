@@ -24,7 +24,24 @@ RESTART='restart(){
  fi
 }'
 preflight(){
- r 'set -e; test "$(id -u)" = 0; test "$(cat /etc/version)" = BZ.6.6.118; grep -Eq "^mtd10: 00100000 00010000 .cfg.$" /proc/mtd; ip -4 addr show dev br-lan | grep -q "192.168.29.1/24"; test -x /usr/etc/utr_api.sh; test -c /dev/fb0; command -v cmp >/dev/null; command -v gzip >/dev/null; command -v cfgmtd >/dev/null; command -v iptables >/dev/null; command -v nohup >/dev/null' || fail 'Stock preflight failed: need root, firmware BZ.6.6.118, the cfg partition, 192.168.29.1/24 on br-lan, and the stock tools'
+ FIRMWARE=$(r 'cat /etc/version') || fail 'Could not read /etc/version'
+ case "$FIRMWARE" in
+  BZ.6.6.118) ;;
+  BZ.6.6.123)
+   [[ ${UTR_EXPERIMENTAL_6_6_123:-} == 1 ]] || fail 'BZ.6.6.123 requires UTR_EXPERIMENTAL_6_6_123=1'
+   [[ "$MODE" != commit ]] || fail 'Flash commit is disabled on experimental BZ.6.6.123'
+   if [[ "$MODE" != remove ]]; then
+    r 'set -e
+      test -x /lib/ld-musl-arm.so.1
+      test -r /usr/lib/libssl.so.1.1
+      for cmd in ip6tables netstat flock curl ethtool iwpriv; do command -v "$cmd" >/dev/null; done
+      iptables -S INPUT >/dev/null
+      ip6tables -S INPUT >/dev/null
+      netstat -lnt >/dev/null' || fail 'Experimental runtime prerequisites failed (ARM loader, libssl.so.1.1, stock commands or firewall inspection)'
+   fi;;
+  *) fail 'Unsupported firmware. Expected BZ.6.6.118 or experimental BZ.6.6.123';;
+ esac
+ r 'set -e; test "$(id -u)" = 0; grep -Eq "^mtd10: 00100000 00010000 \"cfg\"$" /proc/mtd; ip -4 addr show dev br-lan | grep -q "192.168.29.1/24"; test -x /usr/etc/utr_api.sh; test -c /dev/fb0; command -v cmp >/dev/null; command -v gzip >/dev/null; command -v cfgmtd >/dev/null; command -v iptables >/dev/null; command -v nohup >/dev/null' || fail 'Stock preflight failed: need root, the cfg partition, 192.168.29.1/24 on br-lan, and the stock tools'
 }
 owned(){ r 'test -f /etc/persistent/utr-enhanced/stock90-owner && test "$(cat /etc/persistent/utr-enhanced/stock90-owner)" = utr-stock-candidate-1' || fail 'Refusing to modify an installation this stock installer does not own'; }
 stock_display(){
@@ -108,9 +125,10 @@ test "$code" = 200
 case "$MODE" in
  check) preflight; r 'test ! -e /etc/persistent/utr-enhanced && ! iptables -L UTR_V05 -n >/dev/null 2>&1 && ! iptables -L UTR_RC3 -n >/dev/null 2>&1 && ! ip6tables -L UTR_RC3 -n >/dev/null 2>&1 && ! netstat -lnt | grep -Eq ":(8443|8080)[[:space:]]" && ! grep -Fq /etc/persistent/utr-enhanced /tmp/system.cfg && { [ ! -f /etc/persistent/profile ] || ! grep -Fq /etc/persistent/utr-enhanced /etc/persistent/profile; }' || fail 'Stock check failed: an application directory, listener, UTR firewall chain, or persistent reference is already present'; echo 'PASS stock preflight';;
  trial)
-  preflight; stock_display
+  preflight
   [[ $# == 3 && $3 == --confirm-stock ]] || fail 'Usage: stock90.sh trial RUNTIME_DIRECTORY --confirm-stock'
   "$0" check
+  stock_display
   D=$(python3 -c 'import pathlib,sys; print(pathlib.Path(sys.argv[1]).resolve(strict=True))' "$2"); [[ -d "$D/v05" ]] || fail 'Missing runtime bundle'
   # Exactly the allowlisted files; no tar extraction from untrusted archive.
   files=(utr-web.gz utr-gateway-lan status.sh action.sh apply.sh health09.sh scan11.sh recovery11.sh connect20.sh scan20.sh display30.sh tools30.sh)
@@ -122,6 +140,15 @@ case "$MODE" in
   # Compare against manifest without executing arbitrary manifest paths.
   (cd "$S" && python3 "$ROOT/tools/runtime-manifest.py") > "$S/calculated"
   cmp -s "$S/calculated" "$D/SHA256SUMS" || fail 'Manifest mismatch'
+  # Older bundles can carry a valid manifest but still allow flash saves or
+  # reconcile native SSH keys. Require this checkout's reviewed trial scripts.
+  if [[ "$FIRMWARE" == BZ.6.6.123 ]]; then
+    for script in "$S/service.sh" "$S/v05/"*.sh; do
+      expected="$ROOT/src/runtime/${script##*/}"
+      if [[ ${script##*/} == lcd-recover40.sh ]]; then expected="$ROOT/web/lcd-recover40.sh"; fi
+      cmp -s "$script" "$expected" || fail "Experimental trial requires same-checkout script: ${script##*/}"
+    done
+  fi
   gzip -t "$S/v05/utr-web.gz"; for f in "$S/service.sh" "$S/v05/"*.sh; do sh -n "$f"; done
   # Preserve current radio and GRO state; never copy developer settings.
   r 'set -e; for pair in "ath0 hide24" "ath1 hide5"; do set -- $pair; v=$(iwpriv "$1" get_hide_ssid | sed -n "s/.*get_hide_ssid:[[:space:]]*\([01]\).*/\1/p"); case "$v" in 0|1) echo "$2=$v";; *) exit 1;; esac; done; for pair in "eth0 gro0" "eth1 gro1"; do set -- $pair; v=$(ethtool -k "$1" | awk '\''$1=="generic-receive-offload:" {print $2}'\''); case "$v" in on) echo "$2=1";; off) echo "$2=0";; *) exit 1;; esac; done; echo recovery=0' > "$S/v05/settings" || fail 'Could not read the current radio and GRO state'
@@ -133,7 +160,7 @@ case "$MODE" in
   r 'cat /tmp/system.cfg' > "$OUT/system.cfg"; r 'tar -czf - -C /etc persistent' > "$OUT/persistent.tar.gz"; gzip -t "$OUT/persistent.tar.gz"
   cp "$S/password" "$OUT/admin-password"; cp "$S/v05/utr.crt" "$OUT/utr.crt"
   # Stage directly into a new, exclusively owned directory. No flash write in trial.
-  r 'umask 077; mkdir /etc/persistent/utr-enhanced; printf "utr-stock-candidate-1\n" > /etc/persistent/utr-enhanced/stock90-owner; mkdir /etc/persistent/utr-enhanced/v05' || fail 'Could not create the application directory'
+  r 'set -e; umask 077; mkdir /etc/persistent/utr-enhanced; printf "utr-stock-candidate-1\n" > /etc/persistent/utr-enhanced/stock90-owner; mkdir /etc/persistent/utr-enhanced/v05' || fail 'Could not create the application directory'
   trap 'echo "Trial failed. Do not save or reboot until checking the private backup and running stock90.sh remove --confirm-remove if the owned directory exists." >&2' ERR
   scp -q -O "$S/stock90-owner" "$S/service.sh" "$TARGET:$B/"
   scp -q -O "$S/v05/"* "$TARGET:$B/v05/"
@@ -146,7 +173,12 @@ case "$MODE" in
   done
   ((ready)) || fail 'Application listeners did not start'
   if grep -q UTR_RC3_GUARD_BEGIN "$S/v05/health09.sh"; then r "/bin/sh $B/v05/health09.sh --guard-only && /bin/sh $B/v05/health09.sh --guard-check" || fail 'Firewall guard did not pass'; fi; verify_web
-  echo "Trial running; password and private backup: $OUT"; echo 'Do not click Save settings to flash during trial. Commit or discard using this tool. Reboot normally discards trial unless another native operation saves flash.';;
+  echo "Trial running; password and private backup: $OUT"
+  if [[ "$FIRMWARE" == BZ.6.6.123 ]]; then
+    echo 'Experimental trial. Avoid native saves. Use remove --confirm-remove with the same opt-in.'
+  else
+    echo 'Do not click Save settings to flash during trial. Commit or discard using this tool. Reboot normally discards trial unless another native operation saves flash.'
+  fi;;
  commit)
   [[ ${2:-} == --confirm-flash ]] || fail 'Usage: stock90.sh commit --confirm-flash'
   preflight; owned; stock_display; verify_web
@@ -182,6 +214,7 @@ rm -f \"\$before\" \"\$after\"
   [[ ${2:-} == --confirm-remove ]] || fail 'Usage: stock90.sh remove --confirm-remove'
   preflight; owned; stock_display
   if r 'test -f /etc/persistent/utr-enhanced/stock90-cron'; then
+    [[ "$FIRMWARE" == BZ.6.6.118 ]] || fail 'Cron marker found on experimental firmware. Review the saved installation before recovery.'
     old=$(r 'cat /etc/persistent/utr-enhanced/stock90-cron') || fail 'Could not read the saved cron state'
     r 'cat /tmp/system.cfg' > "$S/before" || fail 'Could not read the native configuration'
     python3 "$ROOT/tools/stock-config90.py" remove "$S/before" "$S/after" "$old"
@@ -214,6 +247,9 @@ printf '%s\n' \"\$backup\"
     # A native operation may have persisted the trial. Detect this before removing it.
     saved=$(r 'set -euo pipefail; umask 077; V=$(mktemp -d /tmp/utr90-verify.XXXXXX); trap '\''rm -rf "$V"'\'' EXIT; cfgmtd -r -f "$V/system.cfg" -p "$V/" >/dev/null; if [ -e "$V/persistent/utr-enhanced" ]; then test "$(cat "$V/persistent/utr-enhanced/stock90-owner")" = utr-stock-candidate-1; if grep -Fq "/etc/persistent/utr-enhanced/service.sh" "$V/system.cfg"; then echo "Flash contains the service command but stock90-cron is missing. Refusing removal." >&2; exit 1; fi; echo yes; else echo no; fi') || fail 'Could not read flash to see whether this trial was saved'
     [[ "$saved" == yes || "$saved" == no ]] || fail 'Unrecognized flash readback'
+    if [[ "$FIRMWARE" == BZ.6.6.123 && "$saved" == yes ]]; then
+      fail 'Trial already present in flash. Preserve the private backup and review recovery with the owner.'
+    fi
     stop_owned
     if [[ "$saved" == yes ]]; then
       r "set -euo pipefail

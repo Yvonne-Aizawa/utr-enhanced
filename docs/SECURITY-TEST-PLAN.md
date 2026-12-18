@@ -187,3 +187,15 @@ Still required before a downloadable release, and also absent from CI:
 - Artifact reproducibility for the tarball that would be downloaded: revision, toolchain, checksums, and no native firmware.
 
 Keep LAN access and a private backup for each of those runs. Do not factory-reset the development router to obtain them.
+
+
+## Experimental BZ.6.6.123
+
+**Physical hardware — open, owner performed.** The reported root shell, cfg partition geometry, LAN address, driver queries, framebuffer, daemons, executable API and loader are prerequisite observations. Record the firmware and interfaces for each result. Keep private backups, credentials, raw configuration and captures off issue trackers and CI.
+
+1. Before trial, confirm physical recovery access, a usable private backup, LAN management, normal routing and upstream connectivity. Record native IPv4 and IPv6 firewall rules, listener bindings, driver state and native LCD processes for comparison.
+2. Follow the [same-checkout build and trial procedure](../BUILD.md#experimental-bz66123-trial). Verify the Cortex-A7 static backend starts and the PIE gateway loads through `/lib/ld-musl-arm.so.1`, resolves its `libc.so` dependency and loads the required TLS symbols from `/usr/lib/libssl.so.1.1`. Verify the LAN certificate, redirect, login, session and authenticated dashboard. Check loopback-only backend access, file modes, memory and CPU under normal traffic.
+3. Compare dashboard values against native read-only outputs for `get-lcm-config`, `get-device-name`, `saved-vpns --list` and `uplink-saved-networks`. Check JSON fields, exit status and timeouts locally. Exercise ordinary Wi-Fi, VPN and routing traffic. Verify ath0/ath1 hide-SSID and eth0/eth1 GRO match their baselines. Leave native configuration saves and API setters that might persist settings for follow-up qualification.
+4. Verify native firewall entries survive guard startup and reconciliation. Test management reachability from the LAN and independently from upstream IPv4 and IPv6. Record each family separately. Follow [WAN-BOOT-SSH.md](WAN-BOOT-SSH.md) for the open historical boot-time finding.
+5. Check native LCD handoff and recovery on this firmware, including the native daemons and continuous rendering. The one earlier 6.6.118 recovery run does not qualify 6.6.123. Remove the owned trial and compare configuration, listeners, firewall rules, LCD, SSH access and normal routing against baseline.
+6. Stop after temporary removal. Flash persistence, warm and cold boots, permanent installation and uninstall/reinstall require separate approval and physical testing.

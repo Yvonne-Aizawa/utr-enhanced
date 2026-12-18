@@ -94,9 +94,17 @@ with tempfile.TemporaryDirectory() as d:
     restore = (ROOT / 'web/restore-keys.sh').read_text()
     restore = restore.replace('/etc/persistent/.ssh/authorized_keys', str(persistent))
     restore = restore.replace('/etc/dropbear', str(dropbear))
+    version = persistent.parent / "version"
+    version.write_text("BZ.6.6.118\n")
+    restore = restore.replace("/etc/version", str(version))
     script = d / 'restore.sh'
     script.write_text(restore)
     os.environ['UTR_KEYS_LOCK'] = str(d / 'keys.lock')
+    original = runtime.read_bytes()
+    version.write_text("BZ.6.6.123\n")
+    run(['sh', str(script)])
+    assert runtime.read_bytes() == original
+    version.write_text("BZ.6.6.118\n")
     run(['sh', str(script)])
     assert runtime.read_text() == 'ssh-ed25519 AAAA user@one\nssh-ed25519 CCCC only-runtime\nssh-ed25519 BBBB user@two\n'
     run(['sh', str(script)])
@@ -177,6 +185,9 @@ def prepare_keys(root, persistent_text, runtime_text=None):
     restore = (ROOT / 'web/restore-keys.sh').read_text()
     restore = restore.replace('/etc/persistent/.ssh/authorized_keys', str(persistent))
     restore = restore.replace('/etc/dropbear', str(dropbear))
+    version = persistent.parent / "version"
+    version.write_text("BZ.6.6.118\n")
+    restore = restore.replace("/etc/version", str(version))
     script = root / 'restore.sh'
     script.write_text(restore)
     return script, persistent, runtime, dropbear
