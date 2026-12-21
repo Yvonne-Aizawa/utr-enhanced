@@ -61,6 +61,7 @@ def run(home, args, env_extra, bin_dir):
     env.update(env_extra)
     return subprocess.run(
         ['bash', str(SCRIPT), *args],
+        stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
         env=env,
@@ -563,6 +564,9 @@ def test_remote_router_scripts():
         bad = run_remote(root, 'baseline', blobs, bin_dir)
         require(bad.returncode != 0, 'short token was accepted')
         token.write_bytes(original)
+        token.chmod(0o640)
+        exposed = run_remote(root, 'baseline', blobs, bin_dir)
+        require(exposed.returncode != 0, 'baseline accepted a group-readable token')
         token.chmod(0o600)
         ok = run_remote(root, 'baseline', blobs, bin_dir)
         require(ok.returncode == 0, ok.stdout + ok.stderr)
@@ -634,6 +638,9 @@ def test_remote_router_scripts():
         require((root / 'tmp' / 'utr-hw-token-backup').read_bytes() == original, 'backup is not the original token')
         replacement = b'p2$' + b'b' * 97
         token.write_bytes(replacement)
+        token.chmod(0o640)
+        exposed = run_remote(root, 'migrated', blobs, bin_dir)
+        require(exposed.returncode != 0, 'migrated accepted a group-readable token')
         token.chmod(0o600)
         checked = run_remote(root, 'migrated', blobs, bin_dir)
         require(checked.returncode == 0, checked.stderr)
@@ -811,6 +818,7 @@ def test_interrupt_restores():
         popen_env.update(env)
         proc = subprocess.Popen(
             ['bash', str(SCRIPT), '--run'],
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
