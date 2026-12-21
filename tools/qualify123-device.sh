@@ -44,6 +44,25 @@ same_tree() (
    [ -e "$left/$name" ] || exit 1
  done
 )
+# Called on an allowlisted application tree. Record hashes, never file contents.
+app_record() (
+ cd "$1"
+ for path in . * .[!.]* ..?* v05/* v05/.[!.]* v05/..?*; do
+   [ ! -L "$path" ]
+   [ -e "$path" ] || continue
+   name=$path
+   if [ "$2" = stopped ] && [ "$path" = service.sh.disabled ]; then name=service.sh; fi
+   metadata=$(stat -c '%f %u %g' "$path")
+   digest=-
+   if [ -f "$path" ]; then
+     digest=$(sha256sum < "$path")
+   else
+     [ -d "$path" ]
+   fi
+   printf '%s %s %s\n' "$name" "$metadata" "$digest"
+ done > "$D/record.unsorted"
+ LC_ALL=C sort "$D/record.unsorted"
+)
 app() (
  cd "$1"
  [ ! -L "$1" ]
@@ -80,7 +99,13 @@ app() (
  grep -Eq '^p2\$[0-9a-f]{32}\$[0-9a-f]{64}$' v05/auth-token
  grep -Eq '^[0-9a-f]{40,100}$' v05/auth-secret
  sha256sum -c "$D/auth.sha256" >/dev/null
- if [ "$2" = installed ]; then cmp -s stock90-cron "$D/marker"; fi
+ if [ "$2" = installed ]; then
+   cmp -s stock90-cron "$D/marker"
+   if [ "$state" = installed ]; then
+     app_record "$1" "$3" > "$D/current.record"
+     cmp -s "$D/current.record" "$D/installed.record"
+   fi
+ fi
 )
 check_image() (
  root=$1 cfg=$2 kind=$3 service=$4
@@ -100,6 +125,7 @@ read_flash() (
  check_image "$v/persistent" "$v/system.cfg" "$1" running "$2"
  if [ "$step" = write ] && [ "$1" = installed ] && [ "$state" = stock ]; then
    same_tree "$B" "$v/persistent/utr-enhanced" nested
+   app_record "$v/persistent/utr-enhanced" running > "$D/installed.record"
  fi
  rm -rf "$v"
 )

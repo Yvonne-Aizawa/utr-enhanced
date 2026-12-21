@@ -18,6 +18,9 @@ qualify123(){
  mkdir "$backup/$phase"
  r "umask 077; mkdir '$dir'" || fail 'Qualification lock unavailable'
  scp -q -O "$ROOT/tools/qualify123-device.sh" "$backup/system.cfg" "$backup/persistent.tar.gz" "$S/installed.cfg" "$S/files.sha256" "$backup/auth.sha256" "$TARGET:$dir/"
+ if [[ "$phase" == removal ]]; then
+   scp -q -O "$backup/commit/installed.record" "$TARGET:$dir/"
+ fi
  r "cd '$dir' && sh qualify123-device.sh prepare $expected" || fail 'Live state, flash, or trial ownership differs from the private baseline'
  stock_display
  verify_web
@@ -42,6 +45,8 @@ qualify123(){
  r "cd '$dir' && sh qualify123-device.sh write $expected" || fail 'Persistent operation did not complete. Preserve the journal and review readback before reboot.'
  if [[ "$phase" == removal ]]; then
    r 'set -eo pipefail; listeners=$(netstat -lnt); if echo "$listeners" | grep -Eq ":(8443|8080)[[:space:]]"; then exit 1; fi'
+ else
+   scp -q -O "$TARGET:$dir/installed.record" "$backup/commit/installed.record"
  fi
  touch "$backup/$phase/verified"
  r "rm -rf '$dir'"

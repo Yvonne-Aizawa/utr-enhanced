@@ -228,6 +228,9 @@ def cfgmtd():
     if mode == '-w':
         if prefix.rstrip('/') != '/etc':
             sys.exit(2)
+        if (root / 'sim' / 'drift-on-failure').exists():
+            (flash / 'persistent/utr-enhanced/v05/settings').chmod(0o640)
+            sys.exit(1)
         if (root / 'sim' / 'fail-write').exists():
             sys.exit(1)
         if flash.exists():
@@ -810,6 +813,16 @@ def experimental_trial():
         (flash / 'system.cfg').write_bytes(cfg)
         shutil.rmtree(backup / 'removal')
         shutil.rmtree(op)
+        settings = flash / 'persistent/utr-enhanced/v05/settings'
+        installed_mode = stat.S_IMODE(settings.stat().st_mode)
+        require(installed_mode != 0o640, 'fixture already has drift mode')
+        settings.chmod(0o640)
+        refused = run(remove, opted, check=False)
+        require(refused.returncode and 'private baseline' in refused.stderr
+                and (app / 'service.sh').is_file(), 'preparation accepted flash mode drift')
+        settings.chmod(installed_mode)
+        shutil.rmtree(backup / 'removal')
+        shutil.rmtree(op)
         (fake / 'sim/strict-listeners').touch()
         run(['ssh', 'utr', '/etc/persistent/utr-enhanced/service.sh'], opted)
         for family, extra in [('iptables', '-A UTR_V05 -j RETURN'),
@@ -884,6 +897,27 @@ def experimental_trial():
         require(not (backup / 'removal/verified').exists() and op.exists(),
                 'ambiguous removal cleared its journal')
         require(run(remove, opted, check=False).returncode, 'unverified removal retried')
+        # Exercise the device recovery boundary again with the stopped image.
+        device = 'cd /tmp/utr123-operation && sh qualify123-device.sh '
+        run(['ssh', 'utr', device + 'stage installed'], opted)
+        inject = fake / 'sim/drift-on-failure'
+        inject.touch()
+        refused = run(['ssh', 'utr', device + 'write installed'], opted, check=False)
+        require(refused.returncode and 'Original flash verified' not in refused.stderr
+                and settings.stat().st_mode & 0o777 == 0o640
+                and live_cfg.read_bytes() == original_cfg and not app.exists()
+                and (op / 'removed/service.sh.disabled').exists()
+                and not (backup / 'removal/verified').exists(),
+                'metadata-only failed write released staged state')
+        inject.unlink()
+        settings.chmod(installed_mode)
+        staged_settings = op / 'removed/v05/settings'
+        staged_settings.chmod(0o640)
+        refused = run(['ssh', 'utr', device + 'cancel installed'], opted, check=False)
+        require(refused.returncode and not app.exists() and live_cfg.read_bytes() == original_cfg,
+                'rollback restored a staged application with different metadata')
+        staged_settings.chmod(installed_mode)
+        run(['ssh', 'utr', device + 'cancel installed'], opted)
         # Reload only the simulated router from its known, verified flash image.
         (fake / 'sim/fail-write').unlink()
         shutil.rmtree(app)
