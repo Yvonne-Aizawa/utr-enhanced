@@ -1,6 +1,6 @@
 # Install the prebuilt UTR Enhanced archive
 
-For a temporary trial on standard UTR firmware `BZ.6.6.123`, build the current source checkout and follow the [experimental opt-in and removal procedure](BUILD.md#experimental-bz66123-trial). Physical hardware qualification is pending.
+For a temporary trial on standard UTR firmware `BZ.6.6.123`, build the current source checkout and follow the [experimental opt-in and removal procedure](BUILD.md#experimental-bz66123-trial). The temporary trial has owner hardware evidence. Persistent installation, reboot and owned uninstall remain experimental under the [owner qualification procedure](BUILD.md#bz66123-persistent-qualification-owner-only).
 
 This guide installs the prebuilt archive from tag [v0.9.0-beta.3](https://github.com/Wnt2Fly/utr-enhanced/releases/tag/v0.9.0-beta.3) on a standard UniFi Travel Router. The dashboard inside that archive says 0.9 Beta 3. The installer banner says 0.9 Public Beta 3.
 

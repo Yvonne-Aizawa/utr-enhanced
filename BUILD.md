@@ -139,7 +139,7 @@ Use `install.sh` from the **same git checkout** that produced the bundle. SSH se
 
 Use a spare standard UTR and the **current checkout** for both the installer and the runtime. Complete the cross-build, assembly and manifest verification above. The published Beta 3 runtime predates these restrictions. Keep the runtime local pending redistribution clearance.
 
-The installer compares the staged shell scripts with this checkout as well as verifying the bundle manifest. On 6.6.123 it checks that the musl loader is executable and that `/usr/lib/libssl.so.1.1` is readable. The owner's read-only observations establish the loader path. TLS symbol compatibility and native API output still require the physical trial. During this trial the service skips Dropbear key reconciliation at startup and when applying radio settings.
+The installer compares the staged shell scripts with this checkout as well as verifying the bundle manifest. On 6.6.123 it checks that the musl loader is executable and that `/usr/lib/libssl.so.1.1` is readable. The owner verified certificate-checked HTTPS and dashboard status during the temporary trial recorded in the hardware test plan. During this trial the service skips Dropbear key reconciliation at startup and when applying radio settings.
 
 After completing the owner's baseline checks in [the hardware test plan](docs/SECURITY-TEST-PLAN.md#experimental-bz66123), run these on the **host** using the SSH alias for that router:
 
@@ -152,7 +152,31 @@ export UTR_EXPERIMENTAL_6_6_123=1
 unset UTR_EXPERIMENTAL_6_6_123
 ```
 
-Use the same opt-in and removal command after a failed trial if the installer created the owned directory. Keep the printed private backup and admin password on the host. Avoid native configuration saves, reboot and firmware changes during the trial. A native save can persist the staged directory. Removal reads flash before stopping the service. If readback fails, restore access and retry. If readback finds a saved installation or a cron marker, preserve the backup and arrange owner-reviewed recovery before rebooting. The experimental installer blocks flash commit, and the matching dashboard blocks Save settings to flash.
+Use the same opt-in and removal command after a failed trial if the installer created the owned directory. Keep the printed private backup and admin password on the host. Avoid native configuration saves, reboot and firmware changes during the trial. A native save can persist the staged directory. Removal reads flash before stopping the service. If readback fails, restore access and retry. If readback finds a saved installation or a cron marker, preserve the backup and arrange owner-reviewed recovery before rebooting. The ordinary commit command and the dashboard Save settings to flash remain blocked on this firmware.
+
+### BZ.6.6.123 persistent qualification (owner only)
+
+Use a fresh trial from this checkout on a spare standard unit. Retain the same local build directory and private backup throughout commit and uninstall. Review the baseline, native firewall entries in both families, native configuration, live guard, LAN authentication, upstream tests and stock LCD handoff first. Have local physical recovery, uninterrupted power and an independent upstream host available. Keep other administrators, native provisioning/saves and dashboard changes out of the maintenance window. Installer locks serialize installer calls only. Stop if that window cannot be assured.
+
+The following commands are separate owner decisions. Use the actual directory printed by the successful trial.
+
+```bash
+export UTR_EXPERIMENTAL_6_6_123=1
+backup="$HOME/utr-private-backups/stock90-REPLACE-WITH-THIS-TRIAL"
+./install.sh persist123 "$backup" --confirm-persist123
+```
+
+The installer requires matching live and independently extracted flash baselines, the local ARM build, and the trial receipt for generated settings, TLS files and credentials. Only regular files and directories are admitted to the baseline. Comparison covers directory membership, bytes, owner, group and permission bits. Keep credentials and settings unchanged through uninstall. The native cron configuration may contain at most a single global status. It enables only the reviewed minute job in slot 1 as user `ui`, with the stock service path as its command. Pre-existing jobs, changed native settings and extra application files stop qualification. At startup the existing guard must succeed before the watchdog starts the admin listeners. Native key reconciliation and dashboard flash save remain gated to 6.6.118. Commit verifies the entire native configuration, native tree, application manifest and credential hashes in an independent flash extraction. Preserve the private receipt. Review the physical test plan before authorizing a warm reboot, then a separate cold power cycle.
+
+After both boot observations, use the same host, checkout, build and backup to uninstall.
+
+```bash
+./install.sh uninstall123 "$backup" --confirm-uninstall123
+```
+
+Compare the removal readback and native service baselines before reboot. Repeat installation with a fresh trial and its own private backup for the reinstall case. Record exact commit, firmware, interfaces and any untested paths.
+
+**Interrupted operation or mismatch.** Stop on any error or missing verification receipt. Keep power and LAN access, the original private backup and both journals (the host's `commit/` or `removal/` and the router's `/tmp/utr123-operation`). Avoid reboot, retry, native save and automatic rollback. Compare a fresh `cfgmtd -r` into a private empty directory with the original and expected images, including both native firewall families, cron, owner, credentials, and the full persistent tree. A refused write with verified original flash restores RAM configuration and the original application directory; a stopped removal service stays disabled. On ambiguous readback, staged RAM and the archived service remain available for owner-reviewed recovery. A successful flash write followed by loss of SSH or receipt is also ambiguous. Establish which image is actually present and reconcile RAM under local supervision before resuming. Never delete a journal just to retry or restore an entire private archive over unrelated native changes. Keep backups and hashes private.
 
 ### BZ.6.6.118 installation
 

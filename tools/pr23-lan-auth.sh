@@ -231,7 +231,7 @@ require_sum() {
 
 token_shape() {
   _f=$B/auth-token
-  _mode=$(ls -l "$_f" | awk '{print $1}')
+  _mode=$(stat -c %A "$_f")
   _bytes=$(wc -c < "$_f" | tr -d ' ')
   _flat=$(tr -d '\n' < "$_f" | wc -c | tr -d ' ')
   _prefix=$(dd if="$_f" bs=1 count=3 2>/dev/null)
@@ -384,7 +384,7 @@ case "$op" in
     echo "plaintext bytes=$_bytes prefix=$_prefix"
     ;;
   migrated)
-    _mode=$(ls -l "$B/auth-token" | awk '{print $1}')
+    _mode=$(stat -c %A "$B/auth-token")
     _bytes=$(wc -c < "$B/auth-token" | tr -d ' ')
     _prefix=$(dd if="$B/auth-token" bs=1 count=3 2>/dev/null)
     if cmp -s "$B/auth-token" "$R/tmp/utr-hw-token-backup"; then

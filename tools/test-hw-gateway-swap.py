@@ -74,6 +74,7 @@ def run(home, kind, args, env_extra, bin_dir):
     env.update(env_extra)
     return subprocess.run(
         ['bash', str(SCRIPTS[kind]), *args],
+        stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
         env=env,
@@ -642,6 +643,7 @@ def test_interrupt_restores():
         popen_env.update(env)
         proc = subprocess.Popen(
             ['bash', str(SCRIPTS['exec']), '--run'],
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
