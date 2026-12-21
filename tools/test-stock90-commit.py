@@ -757,15 +757,18 @@ def experimental_trial():
                 (fake / 'sim' / (family + '.rules')).write_text('\n'.join(rules) + '\n')
         restore_firewall()
         rules = fake / 'sim/iptables.rules'
-        with rules.open('a') as table:
-            table.write('-A UTR_V05 -j RETURN\n')
-        refused = run(commit, opted, check=False)
-        require(refused.returncode and 'Pre-write check failed' in refused.stderr
-                and not (fake / 'sim/flash').exists() and not cron.exists()
-                and not (backup / 'commit/verified').exists(), 'commit accepted firewall drift')
-        restore_firewall()
-        shutil.rmtree(backup / 'commit')
-        shutil.rmtree(op)
+        ordered = rules.read_text()
+        intervening = '-A INPUT -i br-lan -p tcp -m tcp --dport 8443 -j ACCEPT'
+        for drift in (ordered + '-A UTR_V05 -j RETURN\n',
+                      ordered.replace(v05[1], intervening + '\n' + v05[1])):
+            rules.write_text(drift)
+            refused = run(commit, opted, check=False)
+            require(refused.returncode and 'Pre-write check failed' in refused.stderr
+                    and not (fake / 'sim/flash').exists() and not cron.exists()
+                    and not (backup / 'commit/verified').exists(), 'commit accepted firewall drift')
+            restore_firewall()
+            shutil.rmtree(backup / 'commit')
+            shutil.rmtree(op)
         (fake / 'sim/fail-write').touch()
         refused = run(commit, opted, check=False)
         require(refused.returncode and 'Original flash verified' in refused.stderr and
@@ -840,7 +843,9 @@ def experimental_trial():
         watchdog_pid.unlink()
         shutil.rmtree(backup / 'removal')
         shutil.rmtree(op)
-        # An independent holder survives listener shutdown. Stop before staging removal.
+        # A busy lock with no recorded watchdog must preserve the live service.
+        listeners = {record: record.read_text() for record in
+                     (fake / 'sim/utr-web.pid', fake / 'sim/utr-gateway-lan.pid')}
         lock_path = fake / 'var/run/utr-enhanced.lock'
         with lock_path.open('a') as holder:
             fcntl.flock(holder, fcntl.LOCK_EX)
@@ -851,8 +856,10 @@ def experimental_trial():
                 'busy watchdog lock allowed removal staging')
         require(op.exists() and not (backup / 'removal/verified').exists(),
                 'busy watchdog lock released the removal journal')
-        (app / 'service.sh.disabled').rename(app / 'service.sh')
-        run(['ssh', 'utr', '/etc/persistent/utr-enhanced/service.sh'], opted)
+        require((app / 'service.sh').is_file(), 'busy watchdog lock disabled startup')
+        for record, original_pid in listeners.items():
+            require(record.read_text() == original_pid, 'busy watchdog lock stopped a listener')
+            os.kill(int(original_pid), 0)
         shutil.rmtree(backup / 'removal')
         shutil.rmtree(op)
         (fake / 'sim/fail-write').touch()

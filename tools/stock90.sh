@@ -84,13 +84,17 @@ jump(){
  esac
 }
 check_chain(){
- table=$("$1" -S) || return 1
- rules=$(printf '%s\n' "$table" | awk -v c="$2" '$2==c && ($1=="-N" || $1=="-A")')
- refs=$(printf '%s\n' "$table" | awk -v c="$2" '{for(i=1;i<NF;i++) if(($i=="-j" || $i=="-g") && $(i+1)==c) print}')
- [ "$rules" = "$(echo "-N $2"; chain_rules "$2")" ] && [ "$refs" = "$(jump "$2")" ]
+ rules=$(printf '%s\n' "$table" | awk -v c="$1" '$2==c && ($1=="-N" || $1=="-A")')
+ refs=$(printf '%s\n' "$table" | awk -v c="$1" '{for(i=1;i<NF;i++) if(($i=="-j" || $i=="-g") && $(i+1)==c) print}')
+ [ "$rules" = "$(echo "-N $1"; chain_rules "$1")" ] && [ "$refs" = "$(jump "$1")" ]
 }
 check_firewall(){
- check_chain iptables UTR_V05 && check_chain iptables UTR_RC3 && check_chain ip6tables UTR_RC3
+ table=$(iptables -S) || return 1
+ first_two=$(printf '%s\n' "$table" | awk '$1=="-A" && $2=="INPUT" && ++n<=2')
+ [ "$first_two" = "$(jump UTR_RC3; jump UTR_V05)" ] || return 1
+ check_chain UTR_V05 && check_chain UTR_RC3 || return 1
+ table=$(ip6tables -S) || return 1
+ check_chain UTR_RC3
 }
 FIREWALL
 }
@@ -104,7 +108,8 @@ P=/var/run/utr-enhanced.pid
 test "$(cat "$B/stock90-owner")" = utr-stock-candidate-1
 
 remove_chain(){
- check_chain "$1" "$2"
+ table=$("$1" -S)
+ check_chain "$2"
  # Exact deletions preserve any foreign rule inserted after inspection.
  { jump "$2"; chain_rules "$2"; } | while read -r op rule; do
    [ "$op" = -A ] || exit 1
@@ -139,6 +144,8 @@ watchdog_pid(){
  fi
 }
 watchdog=$(watchdog_pid)
+exec 8>>/var/run/utr-enhanced.lock
+if [ -z "$watchdog" ]; then flock -n 8; fi
 mv "$B/service.sh" "$B/service.sh.disabled"
 current=$(watchdog_pid)
 [ "$current" = "$watchdog" ]
@@ -149,7 +156,6 @@ sleep 7
 kill "$gateway"
 [ "$(web_pid)" = "$web" ]
 kill "$web"
-exec 8>>/var/run/utr-enhanced.lock
 retries=5
 until flock -n 8; do
  [ "$retries" -gt 0 ] || exit 1
