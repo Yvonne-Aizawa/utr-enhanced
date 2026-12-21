@@ -249,6 +249,8 @@ def cfgmtd():
             shutil.rmtree(persisted)
         shutil.copytree(source / 'persistent', persisted)
         shutil.copy2(source / 'system.cfg', src)
+        if source == flash and (root / 'sim/mode-readback').exists():
+            src.chmod((src.stat().st_mode & 0o7777) ^ 0o040)
         if source == flash and (root / 'sim/corrupt-readback').exists():
             with src.open('ab') as out:
                 out.write(b'changed-readback=1\n')
@@ -687,6 +689,15 @@ def experimental_trial():
         require(not (fake / 'etc/persistent/utr-enhanced').exists(), 'mismatch staged a trial')
         shutil.copy2(bundle / 'v05/action.sh', expected)
         run([install, 'trial', str(bundle), '--confirm-stock'], opted)
+        # Replay the previous host's EXIT cleanup after reboot cleared /tmp
+        # and a new installer has created its directory, before its marker.
+        release = next(cmd for cmd in reversed((fake / 'sim/ssh.log').read_text().splitlines())
+                       if cmd.startswith('rmdir /tmp/utr123-operation'))
+        replacement = fake / 'tmp/utr123-operation'
+        replacement.mkdir()
+        run(['ssh', 'utr', release], opted, check=False)
+        require(replacement.is_dir(), 'late cleanup removed the replacement lock')
+        replacement.rmdir()
         refused = run([install, 'commit', '--confirm-flash'], opted, check=False)
         require(refused.returncode and 'commit is disabled' in refused.stderr, refused.stderr)
         app = fake / 'etc/persistent/utr-enhanced'
@@ -707,6 +718,15 @@ def experimental_trial():
         require(refused.returncode and 'Could not read flash' in refused.stderr, refused.stderr)
         require((fake / 'sim/listeners-up').exists(), 'readback failure stopped service')
         factory_cfg.with_suffix('.offline').rename(factory_cfg)
+        mock_grep = fake / 'opt/mock/bin/grep'
+        for config in ('/tmp/system.cfg', '/tmp/utr123-check.*/system.cfg'):
+            write_exec(mock_grep, '#!/bin/sh\ncase "$2:$3" in /etc/persistent/utr-enhanced:'
+                       + config + ') exit 2;; esac\nexec /usr/bin/grep "$@"\n')
+            refused = run([install, 'remove', '--confirm-remove'], opted, check=False)
+            require(refused.returncode and 'Could not read flash' in refused.stderr
+                    and (app / 'service.sh').is_file() and (fake / 'sim/listeners-up').exists()
+                    and not (fake / 'sim/flash').exists(), 'inspection error allowed removal')
+        mock_grep.unlink()
         loader.unlink()  # A broken runtime must still permit owned cleanup.
         run([install, 'remove', '--confirm-remove'], opted)
         require(not (fake / 'etc/persistent/utr-enhanced').exists(), 'experimental cleanup failed')
@@ -735,6 +755,15 @@ def experimental_trial():
         require(not (fake / 'sim/flash').exists(), 'stale trial wrote flash')
         # Restore this fixture to its pre-attempt snapshot for the next injection.
         live_cfg.write_bytes(original_cfg)
+        shutil.rmtree(backup / 'commit')
+        shutil.rmtree(op)
+        cfg_mode = stat.S_IMODE(live_cfg.stat().st_mode)
+        live_cfg.chmod(cfg_mode ^ 0o040)
+        refused = run(commit, opted, check=False)
+        require(refused.returncode and 'private baseline' in refused.stderr
+                and not (fake / 'sim/flash').exists() and not cron.exists(),
+                'live configuration mode drift allowed staging')
+        live_cfg.chmod(cfg_mode)
         shutil.rmtree(backup / 'commit')
         shutil.rmtree(op)
         unexpected = app / 'v05/unreviewed.sh'
@@ -789,19 +818,20 @@ def experimental_trial():
         shutil.rmtree(backup / 'commit')
         shutil.rmtree(op)
         # Report success from cfgmtd -w, then return inconsistent readback.
-        corrupt = fake / 'sim/corrupt-readback'
-        corrupt.touch()
-        refused = run(commit, opted, check=False)
-        require(refused.returncode and (fake / 'sim/flash').exists(), 'readback injection missed write')
-        require(not (backup / 'commit/verified').exists() and op.exists(), 'bad readback verified')
-        require(run(remove, opted, check=False).returncode, 'uncertain flash allowed removal')
-        # Restore the simulated pre-commit image, never write compensating flash.
-        corrupt.unlink()
-        shutil.rmtree(fake / 'sim/flash')
-        live_cfg.write_bytes(original_cfg)
-        cron.unlink()
-        shutil.rmtree(backup / 'commit')
-        shutil.rmtree(op)
+        for fault in ('corrupt-readback', 'mode-readback'):
+            corrupt = fake / 'sim' / fault
+            corrupt.touch()
+            refused = run(commit, opted, check=False)
+            require(refused.returncode and (fake / 'sim/flash').exists(), 'readback injection missed write')
+            require(not (backup / 'commit/verified').exists() and op.exists(), 'bad readback verified')
+            require(run(remove, opted, check=False).returncode, 'uncertain flash allowed removal')
+            # Restore the simulated pre-commit image, never write compensating flash.
+            corrupt.unlink()
+            shutil.rmtree(fake / 'sim/flash')
+            live_cfg.write_bytes(original_cfg)
+            cron.unlink()
+            shutil.rmtree(backup / 'commit')
+            shutil.rmtree(op)
         run(commit, opted)
         flash = fake / 'sim/flash'
         require_native((flash / 'system.cfg').read_text(), 'experimental commit')
@@ -866,22 +896,24 @@ def experimental_trial():
         # A busy lock with no recorded watchdog must preserve the live service.
         listeners = {record: record.read_text() for record in
                      (fake / 'sim/utr-web.pid', fake / 'sim/utr-gateway-lan.pid')}
-        lock_path = fake / 'var/run/utr-enhanced.lock'
-        with lock_path.open('a') as holder:
-            fcntl.flock(holder, fcntl.LOCK_EX)
-            refused = run(remove, opted, check=False)
-        require(refused.returncode and 'Could not stop the owned service' in refused.stderr,
-                'removal accepted a busy watchdog lock')
-        require(live_cfg.read_bytes() == cfg and (flash / 'persistent/utr-enhanced').is_dir(),
-                'busy watchdog lock allowed removal staging')
-        require(op.exists() and not (backup / 'removal/verified').exists(),
-                'busy watchdog lock released the removal journal')
-        require((app / 'service.sh').is_file(), 'busy watchdog lock disabled startup')
-        for record, original_pid in listeners.items():
-            require(record.read_text() == original_pid, 'busy watchdog lock stopped a listener')
-            os.kill(int(original_pid), 0)
-        shutil.rmtree(backup / 'removal')
-        shutil.rmtree(op)
+        for lock_path in (fake / 'var/run/utr-enhanced.lock', fake / 'tmp/utr93-guard.lock'):
+            with lock_path.open('a') as holder:
+                fcntl.flock(holder, fcntl.LOCK_EX)
+                refused = run(remove, opted, check=False)
+            require(refused.returncode and 'Could not stop the owned service' in refused.stderr,
+                    'removal accepted a busy teardown lock')
+            require(live_cfg.read_bytes() == cfg and (flash / 'persistent/utr-enhanced').is_dir(),
+                    'busy teardown lock allowed removal staging')
+            require(op.exists() and not (backup / 'removal/verified').exists(),
+                    'busy teardown lock released the removal journal')
+            require((app / 'service.sh').is_file(), 'busy teardown lock disabled startup')
+            for record, original_pid in listeners.items():
+                require(record.read_text() == original_pid, 'busy teardown lock stopped a listener')
+                os.kill(int(original_pid), 0)
+            require(all(path.read_bytes() == data for path, data in tables.items())
+                    and (flash / 'system.cfg').read_bytes() == cfg, 'lock contention changed rules or flash')
+            shutil.rmtree(backup / 'removal')
+            shutil.rmtree(op)
         delay = fake / 'sim/delay-web-stop'
         delay.touch()
         (fake / 'sim/fail-write').touch()

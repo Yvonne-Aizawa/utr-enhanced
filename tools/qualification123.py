@@ -26,7 +26,7 @@ def hashes(path, names):
 def prepare(backup, stage, repo):
     if backup.stat().st_uid != os.getuid() or backup.stat().st_mode & 0o077:
         raise ValueError('trial backup must be private to this owner')
-    names = ('system.cfg', 'persistent.tar.gz', 'generated.sha256', 'runtime.sha256',
+    names = ('system.cfg', 'system.cfg.meta', 'persistent.tar.gz', 'generated.sha256', 'runtime.sha256',
              'auth.sha256', 'utr.crt', 'admin-password')
     baseline = hashes(backup / 'baseline.sha256', names)
     for name in names:

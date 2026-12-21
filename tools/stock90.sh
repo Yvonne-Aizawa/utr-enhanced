@@ -50,8 +50,10 @@ preflight(){
 owned(){ r 'test -f /etc/persistent/utr-enhanced/stock90-owner && test "$(cat /etc/persistent/utr-enhanced/stock90-owner)" = utr-stock-candidate-1' || fail 'Refusing to modify an installation this stock installer does not own'; }
 lock_trial123(){
  if [[ "$FIRMWARE" == BZ.6.6.123 ]]; then
-   r 'umask 077; mkdir /tmp/utr123-operation' || fail 'Concurrent or interrupted installer operation'
-   trap 'r "rmdir /tmp/utr123-operation" || true; rm -rf "$S"' EXIT
+   trial_owner=$(openssl rand -hex 16)
+   [[ $trial_owner =~ ^[0-9a-f]{32}$ ]] || fail 'Could not identify temporary operation'
+   r "umask 077; mkdir /tmp/utr123-operation && mkdir /tmp/utr123-operation/$trial_owner" || fail 'Concurrent or interrupted installer operation'
+   trap 'r "rmdir /tmp/utr123-operation/$trial_owner && rmdir /tmp/utr123-operation" || true; rm -rf "$S"' EXIT
  fi
 }
 stock_display(){
@@ -130,6 +132,8 @@ listener_pid(){
 }
 web_pid(){ listener_pid 127.0.0.1:8080 /tmp/utr-web; }
 gateway_pid(){ listener_pid 192.168.29.1:8443 "$B/v05/utr-gateway-lan"; }
+exec 9>>/tmp/utr93-guard.lock
+flock -n 9
 check_firewall
 web=$(web_pid)
 gateway=$(gateway_pid)
@@ -171,8 +175,6 @@ while :; do
  retries=$((retries - 1))
  sleep 1
 done
-exec 9>>/tmp/utr93-guard.lock
-flock -n 9
 check_firewall
 remove_chain iptables UTR_V05
 remove_chain iptables UTR_RC3
@@ -292,6 +294,7 @@ case "$MODE" in
   r 'cat /tmp/system.cfg' > "$OUT/system.cfg"; r 'tar -czf - -C /etc persistent' > "$OUT/persistent.tar.gz"; gzip -t "$OUT/persistent.tar.gz"
   cp "$S/password" "$OUT/admin-password"; cp "$S/v05/utr.crt" "$OUT/utr.crt"
   if [[ "$FIRMWARE" == BZ.6.6.123 ]]; then
+    r 'stat -c "%u:%g:%a" /tmp/system.cfg' > "$OUT/system.cfg.meta"
     (cd "$S" && host_sha256 stock90-owner v05/settings v05/utr.key v05/utr.crt) > "$OUT/generated.sha256"
     cp "$S/calculated" "$OUT/runtime.sha256"
   fi
@@ -311,7 +314,7 @@ case "$MODE" in
   if grep -q UTR_RC3_GUARD_BEGIN "$S/v05/health09.sh"; then r "/bin/sh $B/v05/health09.sh --guard-only && /bin/sh $B/v05/health09.sh --guard-check" || fail 'Firewall guard did not pass'; fi; verify_web
   if [[ "$FIRMWARE" == BZ.6.6.123 ]]; then
     r "cd '$B' && sha256sum v05/auth-token v05/auth-secret" > "$OUT/auth.sha256"
-    (cd "$OUT" && host_sha256 system.cfg persistent.tar.gz generated.sha256 runtime.sha256 auth.sha256 utr.crt admin-password) > "$OUT/baseline.sha256"
+    (cd "$OUT" && host_sha256 system.cfg system.cfg.meta persistent.tar.gz generated.sha256 runtime.sha256 auth.sha256 utr.crt admin-password) > "$OUT/baseline.sha256"
   fi
   echo "Trial running; password and private backup: $OUT"
   if [[ "$FIRMWARE" == BZ.6.6.123 ]]; then
@@ -394,7 +397,7 @@ printf '%s\n' \"\$backup\"
     r 'set -e; umask 077; V=$(mktemp -d /tmp/utr90-verify.XXXXXX); trap '\''rm -rf "$V"'\'' EXIT; cfgmtd -r -f "$V/system.cfg" -p "$V/" >/dev/null; test ! -e "$V/persistent/utr-enhanced"; ! grep -Fq "/etc/persistent/utr-enhanced/service.sh" "$V/system.cfg"' || fail 'Removal flash readback failed'
   else
     if [[ "$FIRMWARE" == BZ.6.6.123 ]]; then
-      r 'set -eu; umask 077; V=$(mktemp -d /tmp/utr123-check.XXXXXX); trap '\''rm -rf "$V"'\'' EXIT; cfgmtd -r -f "$V/system.cfg" -p "$V/" >/dev/null; for f in /tmp/system.cfg "$V/system.cfg"; do test -s "$f"; if grep -Fq /etc/persistent/utr-enhanced "$f"; then exit 1; fi; done' || fail 'Could not read flash or an unowned startup reference remains'
+      r 'set -eu; umask 077; V=$(mktemp -d /tmp/utr123-check.XXXXXX); trap '\''rm -rf "$V"'\'' EXIT; cfgmtd -r -f "$V/system.cfg" -p "$V/" >/dev/null; for f in /tmp/system.cfg "$V/system.cfg"; do test -s "$f"; if grep -Fq /etc/persistent/utr-enhanced "$f"; then exit 1; else test "$?" -eq 1; fi; done' || fail 'Could not read flash or an unowned startup reference remains'
     fi
     # A native operation may have persisted the trial. Detect this before removing it.
     saved=$(r 'set -euo pipefail; umask 077; V=$(mktemp -d /tmp/utr90-verify.XXXXXX); trap '\''rm -rf "$V"'\'' EXIT; cfgmtd -r -f "$V/system.cfg" -p "$V/" >/dev/null; if [ -e "$V/persistent/utr-enhanced" ]; then test "$(cat "$V/persistent/utr-enhanced/stock90-owner")" = utr-stock-candidate-1; if grep -Fq "/etc/persistent/utr-enhanced/service.sh" "$V/system.cfg"; then echo "Flash contains the service command but stock90-cron is missing. Refusing removal." >&2; exit 1; fi; echo yes; else echo no; fi') || fail 'Could not read flash to see whether this trial was saved'

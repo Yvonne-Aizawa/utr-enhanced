@@ -107,12 +107,18 @@ app() (
    fi
  fi
 )
-check_image() (
- root=$1 cfg=$2 kind=$3 service=$4
+check_config() (
+ cfg=$1
  [ ! -L "$cfg" ]
  [ -f "$cfg" ]
  [ "$(stat -c '%h:%u' "$cfg")" = 1:0 ]
- cmp -s "$cfg" "$D/$5"
+ metadata=$(stat -c '%u:%g:%a' "$cfg")
+ [ "$metadata" = "$(cat "$D/system.cfg.meta")" ]
+ cmp -s "$cfg" "$D/$2"
+)
+check_image() (
+ root=$1 cfg=$2 kind=$3 service=$4
+ check_config "$cfg" "$5"
  same_tree "$D/base/persistent" "$root" native
  case "$kind" in
  absent) [ ! -e "$root/utr-enhanced" ] && [ ! -L "$root/utr-enhanced" ] || exit 1;;
@@ -139,7 +145,8 @@ restore_staged(){
  tmp=$(mktemp /tmp/utr123-restore.XXXXXX)
  cp -p /tmp/system.cfg "$tmp"
  cat "$before" > "$tmp"
- cmp -s /tmp/system.cfg "$after"
+ check_config "$tmp" "$before"
+ check_config /tmp/system.cfg "$after"
  mv "$tmp" /tmp/system.cfg
  if [ "$state" = stock ]; then rm "$B/stock90-cron"
  else mv "$D/removed" "$B"; fi
@@ -164,7 +171,8 @@ case "$step" in
    tmp=$(mktemp /tmp/utr123-config.XXXXXX)
    cp -p /tmp/system.cfg "$tmp"
    cat "$after" > "$tmp"
-   cmp -s /tmp/system.cfg "$before"
+   check_config "$tmp" "$after"
+   check_config /tmp/system.cfg "$before"
    mv "$tmp" /tmp/system.cfg;;
  cancel) restore_staged;;
  write)

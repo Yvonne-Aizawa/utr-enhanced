@@ -17,7 +17,7 @@ qualify123(){
  # on error. The owner needs to distinguish an uncertain write from a refusal.
  mkdir "$backup/$phase"
  r "umask 077; mkdir '$dir'" || fail 'Qualification lock unavailable'
- scp -q -O "$ROOT/tools/qualify123-device.sh" "$backup/system.cfg" "$backup/persistent.tar.gz" "$S/installed.cfg" "$S/files.sha256" "$backup/auth.sha256" "$TARGET:$dir/"
+ scp -q -O "$ROOT/tools/qualify123-device.sh" "$backup/system.cfg" "$backup/system.cfg.meta" "$backup/persistent.tar.gz" "$S/installed.cfg" "$S/files.sha256" "$backup/auth.sha256" "$TARGET:$dir/"
  if [[ "$phase" == removal ]]; then
    scp -q -O "$backup/commit/installed.record" "$TARGET:$dir/"
  fi
