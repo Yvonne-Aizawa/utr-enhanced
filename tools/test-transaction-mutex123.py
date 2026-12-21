@@ -6,7 +6,7 @@ import tempfile
 import unittest
 
 
-def operation(root, expected, action, control, transport=None):
+def operation(root, expected, action, control, transport=None, begin=False):
     journal = root / "journal"
     with (root / "mutex").open("rb") as lock:
         try:
@@ -14,16 +14,35 @@ def operation(root, expected, action, control, transport=None):
         except BlockingIOError:
             control.send("busy")
             fcntl.flock(lock, fcntl.LOCK_EX)
-        if not journal.exists() or journal.read_text() != expected:
+        if begin:
+            if journal.exists():
+                control.send("stale")
+                return
+            try:
+                (root / "accepted" / expected).touch(mode=0o600, exist_ok=False)
+            except FileExistsError:
+                control.send("stale")
+                return
+            except OSError:
+                control.send("admission failed")
+                return
+            journal.write_text(expected)
+        elif not journal.exists() or journal.read_text() != expected:
             control.send("stale")
             return
         if transport is not None:
             control.send("writing")
-            assert transport.recv_bytes() == b"request"
+            request = transport.recv_bytes()
+            if request != b"request":
+                control.send("invalid request")
+                return
             try:
                 transport.recv_bytes()
             except EOFError:
                 control.send("disconnected")
+            else:
+                control.send("unexpected data")
+                return
             command = control.recv()
             if command == "retire":
                 journal.unlink()
@@ -36,20 +55,22 @@ class MutexTest(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
-        (self.root / "journal").write_text("owner-A")
+        (self.root / "accepted").mkdir(mode=0o700)
         (self.root / "mutex").touch()
         self.ctx = multiprocessing.get_context("spawn")
+
+    def start_writer(self, request=b"request"):
         self.client, remote = self.ctx.Pipe()
         self.addCleanup(self.client.close)
-        self.writer, self.control = self.start("writer", remote)
+        self.writer, self.control = self.start("writer", remote, begin=True)
         remote.close()
         self.expect(self.control, "writing")
-        self.client.send_bytes(b"request")
+        self.client.send_bytes(request)
 
-    def start(self, action, transport=None):
+    def start(self, action, transport=None, *, begin=False, owner="owner-A"):
         observer, worker = self.ctx.Pipe()
         process = self.ctx.Process(target=operation, args=(
-            self.root, "owner-A", action, worker, transport))
+            self.root, owner, action, worker, transport, begin))
         process.start()
         worker.close()
         self.addCleanup(observer.close)
@@ -68,6 +89,7 @@ class MutexTest(unittest.TestCase):
         self.assertEqual(channel.recv(), message)
 
     def test_waiter_refuses_retired_journal(self):
+        self.start_writer()
         waiter, channel = self.start("staging")
         self.expect(channel, "busy")
         self.client.close()
@@ -80,7 +102,36 @@ class MutexTest(unittest.TestCase):
         self.assertTrue((self.root / "writer").exists())
         self.assertFalse((self.root / "staging").exists())
 
+    def test_duplicate_begin_waiting_for_retirement(self):
+        self.start_writer()
+        _, duplicate = self.start("duplicate", begin=True)
+        self.expect(duplicate, "busy")
+        self.client.close()
+        self.expect(self.control, "disconnected")
+        self.control.send("retire")
+        self.expect(self.control, "done")
+        self.expect(duplicate, "stale")
+        self.assertFalse((self.root / "journal").exists())
+        self.assertFalse((self.root / "duplicate").exists())
+
+        _, fresh = self.start("fresh", begin=True, owner="owner-B")
+        self.expect(fresh, "done")
+        self.assertEqual((self.root / "journal").read_text(), "owner-B")
+
+    def test_admission_store_failure_prevents_begin(self):
+        (self.root / "accepted").rmdir()
+        _, channel = self.start("fresh", begin=True)
+        self.expect(channel, "admission failed")
+        self.assertFalse((self.root / "journal").exists())
+        self.assertFalse((self.root / "fresh").exists())
+
+    def test_wrong_request_is_rejected(self):
+        self.start_writer(b"wrong")
+        self.expect(self.control, "invalid request")
+        self.assertFalse((self.root / "writer").exists())
+
     def test_recovery_after_disconnected_writer_dies(self):
+        self.start_writer()
         self.client.close()
         self.expect(self.control, "disconnected")
         recovery, channel = self.start("recovery")
