@@ -162,8 +162,15 @@ until flock -n 8; do
  retries=$((retries - 1))
  sleep 1
 done
-listeners=$(netstat -lnt)
-if echo "$listeners" | grep -Eq ":(8443|8080)[[:space:]]"; then exit 1; fi
+retries=5
+while :; do
+ listeners=$(netstat -lnt) || exit 1
+ bound=$(printf '%s\n' "$listeners" | awk '$4 ~ /:(8443|8080)$/ {print $4}') || exit 1
+ [ -n "$bound" ] || break
+ [ "$retries" -gt 0 ] || exit 1
+ retries=$((retries - 1))
+ sleep 1
+done
 exec 9>>/tmp/utr93-guard.lock
 flock -n 9
 check_firewall

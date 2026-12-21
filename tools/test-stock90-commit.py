@@ -258,12 +258,15 @@ elif name == 'netstat':
     if (root / 'sim/listeners-up').exists():
         for exe, addr in [('utr-web', '127.0.0.1:8080'), ('utr-gateway-lan', '192.168.29.1:8443')]:
             owner = ''
+            pidfile = root / 'sim' / (exe + '.pid')
+            if ('-lntp' in sys.argv or (root / 'sim/strict-listeners').exists()) and not pidfile.exists():
+                continue
             if '-lntp' in sys.argv:
-                pidfile = root / 'sim' / (exe + '.pid')
-                if not pidfile.exists():
-                    continue
                 owner = pidfile.read_text().strip() + '/' + exe
             print('tcp 0 0', addr, '0.0.0.0:* LISTEN', owner)
+        if ('-lnt' in sys.argv and (root / 'sim/delay-web-stop').exists()
+                and (root / 'etc/persistent/utr-enhanced/service.sh.disabled').exists()):
+            (root / 'sim/sampled-during-stop').touch()
 elif name == 'pidof':
     custom = {'utr40-render', 'utr40-guard', 'utr94-boot'}
     if any(arg in custom for arg in sys.argv[1:]):
@@ -495,7 +498,7 @@ def prepare_fake(fake):
         (fake / 'dev' / name).touch()
     mock = fake / 'opt/mock/bin'
     write_exec(mock / 'listener', r'''#!/usr/bin/python3
-import fcntl, os, signal, sys
+import fcntl, os, signal, sys, time
 from pathlib import Path
 listener = sys.argv[1]
 pid = os.getpid()
@@ -511,6 +514,10 @@ def stop(*args):
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 Path('/sim/inherited-lock-held').touch()
+    if listener == 'utr-web' and Path('/sim/delay-web-stop').exists():
+        # Keep the simulated socket bound through the first shutdown inspection.
+        while not Path('/sim/sampled-during-stop').exists():
+            time.sleep(0.05)
     pidfile.unlink()
     if not any(Path('/sim').glob('utr-*.pid')):
         Path('/sim/listeners-up').unlink(missing_ok=True)
@@ -862,10 +869,16 @@ def experimental_trial():
             os.kill(int(original_pid), 0)
         shutil.rmtree(backup / 'removal')
         shutil.rmtree(op)
+        delay = fake / 'sim/delay-web-stop'
+        delay.touch()
         (fake / 'sim/fail-write').touch()
         refused = run(remove, opted, check=False)
         require(refused.returncode and 'Original flash verified' in refused.stderr,
                 'refused removal lacked verified rollback')
+        require((fake / 'sim/sampled-during-stop').exists() and
+                not (fake / 'sim/listeners-up').exists(),
+                'removal did not wait for delayed listener shutdown')
+        delay.unlink()
         require(live_cfg.read_bytes() == cfg and (app / 'service.sh.disabled').exists(),
                 'removal rollback lost config or enabled the stopped service')
         require(not (backup / 'removal/verified').exists() and op.exists(),
