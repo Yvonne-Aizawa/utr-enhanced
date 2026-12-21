@@ -832,7 +832,22 @@ def experimental_trial():
             cron.unlink()
             shutil.rmtree(backup / 'commit')
             shutil.rmtree(op)
+        def check_late_cleanup():
+            release = (fake / 'sim/ssh.log').read_text().splitlines()[-1]
+            require(not op.exists(), 'successful qualification retained the lock')
+            op.mkdir()
+            require(run(['ssh', 'utr', release], opted, check=False).returncode and op.is_dir(),
+                    'late qualification cleanup released an empty successor lock')
+            journal = op / ('a' * 32)
+            journal.mkdir()
+            evidence = journal / 'installed.record'
+            evidence.write_bytes(b'successor')
+            require(run(['ssh', 'utr', release], opted, check=False).returncode
+                    and evidence.read_bytes() == b'successor', 'successor journal lost')
+            shutil.rmtree(op)
+
         run(commit, opted)
+        check_late_cleanup()
         flash = fake / 'sim/flash'
         require_native((flash / 'system.cfg').read_text(), 'experimental commit')
         require((backup / 'commit/verified').is_file(), 'missing commit receipt')
@@ -896,7 +911,8 @@ def experimental_trial():
         # A busy lock with no recorded watchdog must preserve the live service.
         listeners = {record: record.read_text() for record in
                      (fake / 'sim/utr-web.pid', fake / 'sim/utr-gateway-lan.pid')}
-        for lock_path in (fake / 'var/run/utr-enhanced.lock', fake / 'tmp/utr93-guard.lock'):
+        watchdog_lock = fake / 'var/run/utr-enhanced.lock'
+        for lock_path in (watchdog_lock, fake / 'tmp/utr93-guard.lock'):
             with lock_path.open('a') as holder:
                 fcntl.flock(holder, fcntl.LOCK_EX)
                 refused = run(remove, opted, check=False)
@@ -930,7 +946,8 @@ def experimental_trial():
                 'ambiguous removal cleared its journal')
         require(run(remove, opted, check=False).returncode, 'unverified removal retried')
         # Exercise the device recovery boundary again with the stopped image.
-        device = 'cd /tmp/utr123-operation && sh qualify123-device.sh '
+        journal, = op.iterdir()
+        device = f'cd /tmp/utr123-operation/{journal.name} && sh qualify123-device.sh '
         run(['ssh', 'utr', device + 'stage installed'], opted)
         inject = fake / 'sim/drift-on-failure'
         inject.touch()
@@ -938,12 +955,12 @@ def experimental_trial():
         require(refused.returncode and 'Original flash verified' not in refused.stderr
                 and settings.stat().st_mode & 0o777 == 0o640
                 and live_cfg.read_bytes() == original_cfg and not app.exists()
-                and (op / 'removed/service.sh.disabled').exists()
+                and (journal / 'removed/service.sh.disabled').exists()
                 and not (backup / 'removal/verified').exists(),
                 'metadata-only failed write released staged state')
         inject.unlink()
         settings.chmod(installed_mode)
-        staged_settings = op / 'removed/v05/settings'
+        staged_settings = journal / 'removed/v05/settings'
         staged_settings.chmod(0o640)
         refused = run(['ssh', 'utr', device + 'cancel installed'], opted, check=False)
         require(refused.returncode and not app.exists() and live_cfg.read_bytes() == original_cfg,
@@ -964,7 +981,7 @@ def experimental_trial():
         while not all(record.is_file() and record.read_text().strip().isdigit() for record in records):
             require(time.monotonic() < deadline, 'watchdog and listeners failed to start')
             time.sleep(0.05)
-        lock_check = ['flock', '-n', str(lock_path), 'true']
+        lock_check = ['flock', '-n', str(watchdog_lock), 'true']
         require(run(lock_check, opted, check=False).returncode == 1, 'watchdog lock was free')
         unrelated = work / 'utr-web'
         shutil.copy2(shutil.which('sleep'), unrelated)
@@ -972,6 +989,7 @@ def experimental_trial():
             try:
                 (fake / 'sim/unrelated.pid').write_text(str(other.pid))
                 run(remove, opted)
+                check_late_cleanup()
                 require(other.poll() is None, 'same-name unrelated process was signalled')
             finally:
                 other.terminate()

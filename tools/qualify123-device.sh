@@ -3,7 +3,10 @@
 set -eu
 umask 077
 D=$(pwd)
-[ "$D" = /tmp/utr123-operation ]
+[ "${D%/*}" = /tmp/utr123-operation ]
+owner=${D##*/}
+[ "${#owner}" -eq 32 ]
+case "$owner" in *[!0-9a-f]*) exit 1;; esac
 [ "$(cat /etc/version)" = BZ.6.6.123 ]
 B=/etc/persistent/utr-enhanced
 step=$1

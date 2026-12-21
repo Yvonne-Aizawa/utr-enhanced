@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Sourced by the host installer after the exact firmware/owner gates.
 qualify123(){
- local backup dir=/tmp/utr123-operation phase expected
+ local backup lock=/tmp/utr123-operation owner dir phase expected
  backup=$(cd "$1" && pwd)
  python3 "$ROOT/tools/qualification123.py" "$backup" "$S" "$ROOT"
  if [[ "$MODE" == persist123 ]]; then
@@ -16,7 +16,10 @@ qualify123(){
  # Exclusive on the host even across a router reboot. Retain both journals
  # on error. The owner needs to distinguish an uncertain write from a refusal.
  mkdir "$backup/$phase"
- r "umask 077; mkdir '$dir'" || fail 'Qualification lock unavailable'
+ owner=$(openssl rand -hex 16)
+ [[ $owner =~ ^[0-9a-f]{32}$ ]] || fail 'Could not identify qualification operation'
+ dir=$lock/$owner
+ r "umask 077; mkdir '$lock' && mkdir '$dir'" || fail 'Qualification lock unavailable'
  scp -q -O "$ROOT/tools/qualify123-device.sh" "$backup/system.cfg" "$backup/system.cfg.meta" "$backup/persistent.tar.gz" "$S/installed.cfg" "$S/files.sha256" "$backup/auth.sha256" "$TARGET:$dir/"
  if [[ "$phase" == removal ]]; then
    scp -q -O "$backup/commit/installed.record" "$TARGET:$dir/"
@@ -49,6 +52,7 @@ qualify123(){
    scp -q -O "$TARGET:$dir/installed.record" "$backup/commit/installed.record"
  fi
  touch "$backup/$phase/verified"
- r "rm -rf '$dir'"
+ # A missing owner directory must stop cleanup before it touches the shared lock.
+ r "rm -r '$dir' && rmdir '$lock'" || fail 'Qualification journal ownership changed or cleanup failed'
  echo "PASS experimental $phase and independent flash readback."
 }
