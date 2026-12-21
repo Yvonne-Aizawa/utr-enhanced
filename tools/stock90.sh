@@ -48,18 +48,22 @@ preflight(){
  r 'set -e; test "$(id -u)" = 0; grep -Eq "^mtd10: 00100000 00010000 \"cfg\"$" /proc/mtd; ip -4 addr show dev br-lan | grep -q "192.168.29.1/24"; test -x /usr/etc/utr_api.sh; test -c /dev/fb0; command -v cmp >/dev/null; command -v gzip >/dev/null; command -v cfgmtd >/dev/null; command -v iptables >/dev/null; command -v nohup >/dev/null' || fail 'Stock preflight failed: need root, the cfg partition, 192.168.29.1/24 on br-lan, and the stock tools'
 }
 owned(){ r 'test -f /etc/persistent/utr-enhanced/stock90-owner && test "$(cat /etc/persistent/utr-enhanced/stock90-owner)" = utr-stock-candidate-1' || fail 'Refusing to modify an installation this stock installer does not own'; }
+# Keep the mutex inode for the entire boot, including after journal cleanup.
+journal123(){
+ r "umask 077; exec 7>>/var/run/utr123-operation.lock && flock -n 7 && $1"
+}
 lock_trial123(){
  if [[ "$FIRMWARE" == BZ.6.6.123 ]]; then
    trial_owner=$(openssl rand -hex 16)
    [[ $trial_owner =~ ^[0-9a-f]{32}$ ]] || fail 'Could not identify temporary operation'
-   r "umask 077; mkdir /tmp/utr123-operation && mkdir /tmp/utr123-operation/$trial_owner" || fail 'Concurrent or interrupted installer operation'
-   trap 'r "rmdir /tmp/utr123-operation/$trial_owner && rmdir /tmp/utr123-operation" || true; rm -rf "$S"' EXIT
+   journal123 "mkdir /tmp/utr123-operation && mkdir /tmp/utr123-operation/$trial_owner" || fail 'Concurrent or interrupted installer operation'
+   trap 'journal123 "rmdir /tmp/utr123-operation/$trial_owner && rmdir /tmp/utr123-operation" || true; rm -rf "$S"' EXIT
  fi
 }
 stock_display(){
  if r 'pidof utr40-render utr40-guard utr94-boot >/dev/null'; then
    owned || fail 'Custom display active on an unowned installation; refusing to modify it'
-   r 'touch /tmp/utr94-boot-once; : > /tmp/utr40-display.stop'
+   r "${1:+cd '$1' || exit 1; }touch /tmp/utr94-boot-once && : > /tmp/utr40-display.stop" || fail 'LCD handoff refused'
  fi
  for ((i=0;i<30;i++)); do
    if r 'for n in lcm-display ulcmd; do p=$(pidof "$n"); [ -n "$p" ] || exit 1; for i in $p; do grep -Eq "^State:[[:space:]]+[RSDI]" /proc/$i/status || exit 1; done; done; ! pidof utr40-render utr40-guard utr94-boot >/dev/null'; then return 0; fi
@@ -102,7 +106,8 @@ FIREWALL
 }
 stop_owned(){
  if [[ "$MODE" == uninstall123 ]]; then
-   r "$(firewall_checks123)
+   r "cd '${1:?missing qualification directory}' || exit 1
+$(firewall_checks123)
 $(cat <<'STRICT_STOP'
 set -eu
 B=/etc/persistent/utr-enhanced

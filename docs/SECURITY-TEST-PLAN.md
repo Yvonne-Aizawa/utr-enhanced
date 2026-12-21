@@ -191,6 +191,10 @@ Keep LAN access and a private backup for each of those runs. Do not factory-rese
 
 ## Experimental BZ.6.6.123
 
+During owner-supervised recovery on BZ.6.6.123, hold an exclusive flock on `/var/run/utr123-operation.lock` across inspection and any removal of the operation journal. Leave the mutex file in place for the entire boot. Both installer paths use its inode to serialize journal acquisition and cleanup.
+
+**Simulated — PR #4 follow-up container.** The host suite exited 1 on base revision `eab3024485f0b3dcf4ab10524bee61b49c985f11` with the follow-up changes (SHA-256 of the Git diff for the three changed files under `tools/` was `81fe06189197484bc54d1d113c7f0021ed14654e04e394529fbff9e89361d20f`). The stock fixture failed at its first SSH invocation because the container denied the user-namespace UID mapping. Neither firmware lifecycle completed. One shipped-source binary comparison skipped because the ARM cross-compiler was absent. The passing full-suite requirement remains open.
+
 **Simulated — owner-run Fedora host tests for PR #4.** At commit `23c3f3f546361dc3ae3cccf54b0235691509d0d1`, the owner ran `bash tools/ci/host-tests.sh`. The BZ.6.6.123 persistence, refusal, rollback, flash readback and owned removal cases passed, as did the existing BZ.6.6.118 lifecycle cases. One shipped-source test was skipped. The only failing suite was `tools/test-pr23-lan-auth.py`. On this SELinux host, `ls -l` displayed the token mode as `-rw-------.`. The owner locally changed both token permission checks in `tools/pr23-lan-auth.sh` to use `stat -c %A`, retaining the exact `-rw-------` comparison. The owner reran the affected suite and recorded exit code 0.
 
 **Physical hardware — open, owner performed.** The reported root shell, cfg partition geometry, LAN address, driver queries, framebuffer, daemons, executable API and loader are prerequisite observations. Record the firmware and interfaces for each result. Keep private backups, credentials, raw configuration and captures off issue trackers and CI.

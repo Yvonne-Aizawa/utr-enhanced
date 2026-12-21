@@ -211,7 +211,7 @@ def cfgmtd():
         if a in ('-w', '-r'):
             mode = a
         elif a == '-f':
-            src = args[i + 1]
+            src = Path(args[i + 1])
             i += 1
         elif a == '-p':
             prefix = args[i + 1]
@@ -275,7 +275,7 @@ elif name == 'netstat':
 elif name == 'pidof':
     custom = {'utr40-render', 'utr40-guard', 'utr94-boot'}
     if any(arg in custom for arg in sys.argv[1:]):
-        sys.exit(1)
+        sys.exit(0 if (root / 'sim/lose-before-lcd').exists() else 1)
     ids = {'lcm-display': '123', 'ulcmd': '124'}
     found = [ids[arg] for arg in sys.argv[1:] if arg in ids]
     if not found:
@@ -361,6 +361,10 @@ if len(pos) != 2 or pos[0] != 'utr':
 # Probe an isolated stand-in for the ARM loader without executing target code.
 cmd = pos[1].replace('/lib/ld-musl-arm.so.1', '/sim/ld-musl-arm.so.1')
 cmd = cmd.replace('/usr/lib/libssl.so.1.1', '/sim/libssl.so.1.1')
+for fault, boundary in [('lose-before-lcd', 'touch /tmp/utr94-boot-once'),
+                        ('lose-before-stop', 'remove_chain(){')]:
+    if (fake / 'sim' / fault).exists() and boundary in cmd:
+        (fake / 'tmp/utr123-operation').rename(fake / 'sim/lost-journal')
 with (fake / 'sim' / 'ssh.log').open('a') as fh:
     fh.write(cmd.replace('\n', ' | ')[:500] + '\n')
 data = b'' if sys.stdin.isatty() else sys.stdin.buffer.read()
@@ -692,7 +696,7 @@ def experimental_trial():
         # Replay the previous host's EXIT cleanup after reboot cleared /tmp
         # and a new installer has created its directory, before its marker.
         release = next(cmd for cmd in reversed((fake / 'sim/ssh.log').read_text().splitlines())
-                       if cmd.startswith('rmdir /tmp/utr123-operation'))
+                       if '&& rmdir /tmp/utr123-operation/' in cmd)
         replacement = fake / 'tmp/utr123-operation'
         replacement.mkdir()
         run(['ssh', 'utr', release], opted, check=False)
@@ -824,6 +828,12 @@ def experimental_trial():
             refused = run(commit, opted, check=False)
             require(refused.returncode and (fake / 'sim/flash').exists(), 'readback injection missed write')
             require(not (backup / 'commit/verified').exists() and op.exists(), 'bad readback verified')
+            if fault == 'mode-readback':
+                journal, = op.iterdir()
+                reads = list(journal.glob('read.*/system.cfg'))
+                require(any(path.read_bytes() == live_cfg.read_bytes()
+                            and stat.S_IMODE(path.stat().st_mode) == (cfg_mode ^ 0o040)
+                            for path in reads), 'fixture did not produce metadata-only readback drift')
             require(run(remove, opted, check=False).returncode, 'uncertain flash allowed removal')
             # Restore the simulated pre-commit image, never write compensating flash.
             corrupt.unlink()
@@ -846,7 +856,18 @@ def experimental_trial():
                     and evidence.read_bytes() == b'successor', 'successor journal lost')
             shutil.rmtree(op)
 
+        # At the last rmdir, owner evidence has been removed. Model manual
+        # removal of the empty parent and try the actual successor acquisition.
+        acquire = next(cmd for cmd in (fake / 'sim/ssh.log').read_text().splitlines()
+                       if "&& mkdir '/tmp/utr123-operation'" in cmd)
+        (fake / 'sim/acquire').write_text(acquire)
+        mock_rmdir = fake / 'opt/mock/bin/rmdir'
+        write_exec(mock_rmdir, '#!/bin/sh\nset -eu\n/usr/bin/rmdir "$@"\n'
+                   'if sh /sim/acquire; then exit 1; fi\nmkdir "$1"\n/usr/bin/rmdir "$1"\ntouch /sim/serialized-cleanup\n')
         run(commit, opted)
+        require((fake / 'sim/serialized-cleanup').is_file(), 'cleanup boundary was missed')
+        mock_rmdir.unlink()
+        commit_release = (fake / 'sim/ssh.log').read_text().splitlines()[-1]
         check_late_cleanup()
         flash = fake / 'sim/flash'
         require_native((flash / 'system.cfg').read_text(), 'experimental commit')
@@ -912,6 +933,23 @@ def experimental_trial():
         listeners = {record: record.read_text() for record in
                      (fake / 'sim/utr-web.pid', fake / 'sim/utr-gateway-lan.pid')}
         watchdog_lock = fake / 'var/run/utr-enhanced.lock'
+        for fault in ('lose-before-lcd', 'lose-before-stop'):
+            injection = fake / 'sim' / fault
+            injection.touch()
+            refused = run(remove, opted, check=False)
+            require(refused.returncode and (fake / 'sim/lost-journal').is_dir(),
+                    'missing journal did not interrupt ' + fault)
+            require((app / 'service.sh').is_file() and all(path.read_bytes() == data
+                    for path, data in tables.items()) and (flash / 'system.cfg').read_bytes() == cfg
+                    and not (backup / 'removal/verified').exists(), 'stale teardown mutated installation')
+            for record, original_pid in listeners.items():
+                require(record.read_text() == original_pid, 'stale teardown stopped a listener')
+                os.kill(int(original_pid), 0)
+            for marker in ('utr94-boot-once', 'utr40-display.stop'):
+                require(not (fake / 'tmp' / marker).exists(), 'stale LCD handoff changed live state')
+            injection.unlink()
+            shutil.rmtree(fake / 'sim/lost-journal')
+            shutil.rmtree(backup / 'removal')
         for lock_path in (watchdog_lock, fake / 'tmp/utr93-guard.lock'):
             with lock_path.open('a') as holder:
                 fcntl.flock(holder, fcntl.LOCK_EX)
@@ -961,6 +999,8 @@ def experimental_trial():
         inject.unlink()
         settings.chmod(installed_mode)
         staged_settings = journal / 'removed/v05/settings'
+        require(run(['ssh', 'utr', commit_release], opted, check=False).returncode
+                and staged_settings.is_file(), 'late commit cleanup deleted staged removal')
         staged_settings.chmod(0o640)
         refused = run(['ssh', 'utr', device + 'cancel installed'], opted, check=False)
         require(refused.returncode and not app.exists() and live_cfg.read_bytes() == original_cfg,
